@@ -521,6 +521,38 @@ async def test_upsert_scan_jobs_batch_inserts_only_new_jobs_in_one_call():
     assert set(await db.get_scan_jobs_by_guids(["old", "a", "b", "zz"])) == {"old", "a", "b"}
 
 
+async def test_upsert_scan_jobs_batch_persists_external_ids():
+    """A library sync must store the IMDb/TMDB ids the external lookups match on."""
+    await db.upsert_scan_jobs_batch([{
+        "plex_guid": "ext", "title": "Film", "file_path": "/m/film.mkv", "rating_key": "1",
+        "library_id": "l", "library_title": "L", "imdb_id": "tt123", "tmdb_id": "456",
+    }])
+
+    job = await db.get_scan_job_by_guid("ext")
+    assert job["imdb_id"] == "tt123"
+    assert job["tmdb_id"] == "456"
+
+
+async def test_refresh_backfills_external_ids_without_clearing_them():
+    """Older rows gain ids on the next sync; an empty Plex value must not erase them."""
+    await db.upsert_scan_job(
+        "old", "Old", "/m/old.mkv", "1", "l", "L", imdb_id="tt1", tmdb_id="11",
+    )
+    await db.refresh_scan_job_metadata_batch([
+        ("old", "New", "/m/old.mkv", "1", "", None, "", "", "[]", "tt2", "22"),
+    ])
+    job = await db.get_scan_job_by_guid("old")
+    assert job["imdb_id"] == "tt2"
+    assert job["tmdb_id"] == "22"
+
+    await db.refresh_scan_job_metadata_batch([
+        ("old", "New", "/m/old.mkv", "1", "", None, "", "", "[]", "", ""),
+    ])
+    job = await db.get_scan_job_by_guid("old")
+    assert job["imdb_id"] == "tt2"
+    assert job["tmdb_id"] == "22"
+
+
 async def test_upsert_scan_jobs_batch_returns_zero_for_empty_input():
     assert await db.upsert_scan_jobs_batch([]) == 0
 

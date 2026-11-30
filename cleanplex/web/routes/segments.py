@@ -176,7 +176,8 @@ async def sync_library(library_id: str):
         # so that manual rating changes in Plex are reflected after sync.
         existing_items = [i for i in file_items if i.plex_guid in existing_guids]
         await db.refresh_scan_job_metadata_batch([
-            (i.plex_guid, i.title, i.file_path, i.rating_key, i.content_rating, i.year, i.show_guid, i.show_rating_key, json.dumps(i.part_files))
+            (i.plex_guid, i.title, i.file_path, i.rating_key, i.content_rating, i.year, i.show_guid,
+             i.show_rating_key, json.dumps(i.part_files), getattr(i, "imdb_id", ""), getattr(i, "tmdb_id", ""))
             for i in existing_items
         ])
 

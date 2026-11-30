@@ -5,7 +5,6 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 
 from ... import database as db
-from ... import plex_client as plex_mod
 from ... import whenjumpscare
 from ...logger import get_logger
 
@@ -43,14 +42,8 @@ async def fetch_jumpscares(plex_guid: str):
             detail="WhenJumpScare only indexes films, not TV episodes.",
         )
 
+    # Rows synced before external IDs were captured get them on the next library sync.
     tmdb_id = str(job.get("tmdb_id") or "").strip()
-    if not tmdb_id and job.get("rating_key"):
-        # Older rows were synced before external IDs were captured; ask Plex once.
-        try:
-            item = await plex_mod.get_client().get_library_item(str(job["rating_key"]))
-            tmdb_id = str(getattr(item, "tmdb_id", "") or "").strip() if item else ""
-        except RuntimeError:
-            tmdb_id = ""
     if not tmdb_id:
         raise HTTPException(
             status_code=409,

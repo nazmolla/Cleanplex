@@ -2864,6 +2864,7 @@ async def upsert_scan_jobs_batch(jobs: list[dict]) -> int:
             j["plex_guid"], j["title"], j["file_path"], j.get("part_files", ""), j["rating_key"],
             j["library_id"], j["library_title"], j.get("content_rating", ""), j.get("media_type", "movie"),
             j.get("year"), j.get("show_guid", ""), j.get("show_rating_key", ""), j.get("duration_ms", 0),
+            j.get("imdb_id", ""), j.get("tmdb_id", ""),
         )
         for j in jobs
     ]
@@ -2871,8 +2872,8 @@ async def upsert_scan_jobs_batch(jobs: list[dict]) -> int:
         before = conn.total_changes
         await conn.executemany(
             "INSERT OR IGNORE INTO scan_jobs"
-            "(plex_guid, title, file_path, part_files, rating_key, library_id, library_title, content_rating, media_type, year, show_guid, show_rating_key, duration_ms) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "(plex_guid, title, file_path, part_files, rating_key, library_id, library_title, content_rating, media_type, year, show_guid, show_rating_key, duration_ms, imdb_id, tmdb_id) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             rows,
         )
         await conn.commit()
@@ -3212,11 +3213,12 @@ async def get_existing_guids(guids: list[str]) -> set[str]:
 
 
 async def refresh_scan_job_metadata_batch(
-    items: list[tuple[str, str, str, str, str, int | None, str, str, str]],
+    items: list[tuple[str, str, str, str, str, int | None, str, str, str, str, str]],
 ) -> None:
     """Update mutable Plex metadata for multiple existing scan jobs in a single transaction.
 
-    Each item is (plex_guid, title, file_path, rating_key, content_rating, year, show_guid, show_rating_key, part_files).
+    Each item is (plex_guid, title, file_path, rating_key, content_rating, year,
+    show_guid, show_rating_key, part_files, imdb_id, tmdb_id).
     Does not touch scan status or progress.
     """
     if not items:
@@ -3228,14 +3230,19 @@ async def refresh_scan_job_metadata_batch(
             " content_key=CASE WHEN file_path != ? THEN '' ELSE content_key END,"
             " content_size=CASE WHEN file_path != ? THEN 0 ELSE content_size END,"
             " content_mtime=CASE WHEN file_path != ? THEN 0 ELSE content_mtime END,"
-            # Backfill show_guid/show_rating_key from Plex for episodes synced before these columns existed.
+            # Backfill show_guid/show_rating_key and external ids from Plex for rows synced
+            # before those columns existed. An empty value keeps the stored one.
             " show_guid=CASE WHEN ? != '' THEN ? ELSE show_guid END,"
-            " show_rating_key=CASE WHEN ? != '' THEN ? ELSE show_rating_key END"
+            " show_rating_key=CASE WHEN ? != '' THEN ? ELSE show_rating_key END,"
+            " imdb_id=CASE WHEN ? != '' THEN ? ELSE imdb_id END,"
+            " tmdb_id=CASE WHEN ? != '' THEN ? ELSE tmdb_id END"
             " WHERE plex_guid=?",
             [(title, file_path, part_files, rating_key, content_rating, year,
               file_path, file_path, file_path,
-              show_guid, show_guid, show_rating_key, show_rating_key, plex_guid)
-             for plex_guid, title, file_path, rating_key, content_rating, year, show_guid, show_rating_key, part_files in items],
+              show_guid, show_guid, show_rating_key, show_rating_key,
+              imdb_id, imdb_id, tmdb_id, tmdb_id, plex_guid)
+             for plex_guid, title, file_path, rating_key, content_rating, year, show_guid,
+             show_rating_key, part_files, imdb_id, tmdb_id in items],
         )
         # Keep single-version rows in sync when metadata is refreshed without sync_title_versions_batch.
         await conn.executemany(
@@ -3245,7 +3252,7 @@ async def refresh_scan_job_metadata_batch(
             "content_mtime=CASE WHEN file_path != ? THEN 0 ELSE content_mtime END "
             "WHERE plex_guid=? AND (SELECT COUNT(*) FROM title_versions v2 WHERE v2.plex_guid = title_versions.plex_guid) = 1",
             [(file_path, part_files, file_path, file_path, file_path, plex_guid)
-             for plex_guid, _t, file_path, _rk, _cr, _yr, _sg, _srk, part_files in items],
+             for plex_guid, _t, file_path, _rk, _cr, _yr, _sg, _srk, part_files, _imdb, _tmdb in items],
         )
         await conn.commit()
 
