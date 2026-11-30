@@ -8,6 +8,19 @@
 
 A home server service that watches your Plex streams and, for the accounts you choose, **skips or mutes** the parts of a film that contain nudity or profanity. The scenes are found ahead of time by scanning your library (or imported from skip files other people have made); at playback time it is only a database lookup.
 
+## How this fork differs from upstream
+
+This is a clean fork of `nazmolla/Cleanplex` v0.2.5 ("Hayaa for Plex"), released as **0.2.6**. Everything upstream does — the [front door](#stream-filtering-for-every-client-front-door), Hayaa community sync, local scanning with SigLIP and the false-positive verifier, and the web UI — is unchanged. These are the only additions:
+
+- **VideoSkip Exchange as a second skip source.** Search the free [VideoSkip Exchange](https://videoskip.org/exchange/) and apply a human-graded `.skp` file from the *VideoSkip* page, or let a bounded background queue fetch missing titles. Matching prefers the IMDb/TMDB IDs Plex supplies, then title + year or show + season/episode. Nothing is mirrored. See [Importing Skip Files](#importing-skip-files).
+- **WhenJumpScare for films.** Fetch human-timed fear markers on demand from the same page; they are never cached or mirrored.
+- **Kids / Teens / Adults starter profiles.** One-click strictness levels in each user's category matrix, still fully editable. See [Users](#users-under-settings).
+- **Additive segment merging with provenance.** Overlapping same-category ranges from several sources are merged and both sources recorded in `sources`; different categories stay separate so each user's strictness still decides what fires. Hayaa claims are left untouched.
+- **Rescan keeps your imports.** A rescan only replaces detector output — imported, subtitle, manual and external segments survive.
+- **External IDs from Plex.** IMDb/TMDB IDs are stored on library sync so the external lookups above can match accurately.
+
+The image for this fork is **`ghcr.io/loukaniko85/cleanplex:0.2.6`** (also `:0.2` and `:latest`) — substitute it for `ghcr.io/nazmolla/cleanplex` in the Docker examples below. The install-script links and documentation site below still point at upstream, so they install the version *without* these additions.
+
 ## About
 
 ### What "Hayaa" means
