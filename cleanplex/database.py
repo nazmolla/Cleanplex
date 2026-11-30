@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .user_profiles import PROFILES, effective_prefs
+
 import aiosqlite
 
 from .importers._common import CATEGORIES, severity_for_labels
@@ -525,6 +527,8 @@ async def init_db() -> None:
         # Catch only the specific OperationalError SQLite raises for duplicate columns;
         # any other error (e.g. corrupt DB, permission failure) is re-raised immediately.
         migrations = [
+            # Per-user filtering profile; existing rows become Adults, the default.
+            "ALTER TABLE user_filters ADD COLUMN profile TEXT NOT NULL DEFAULT 'adults'",
             # External IDs used by VideoSkip and WhenJumpScare lookups. Old rows have
             # empty values; a library sync backfills them via refresh metadata.
             "ALTER TABLE scan_jobs ADD COLUMN imdb_id TEXT DEFAULT ''",
@@ -1130,9 +1134,21 @@ async def get_user_category_prefs(username: str) -> dict[str, dict]:
         return {r["category"]: {"level": r["level"], "action": r["action"]} for r in rows}
 
 
+async def get_effective_user_category_prefs(username: str) -> dict[str, dict]:
+    """Return this viewer's levels: profile baseline plus stored per-category overrides."""
+    record = await get_user_filter(username)
+    profile = (record or {}).get("profile") or "adults"
+    return effective_prefs(profile, await get_user_category_prefs(username))
+
+
 async def upsert_user_category_pref(username: str, category: str, level: int, action: str = "") -> None:
-    """Set one user's filtering level (0-4) and optional action override for a category."""
+    """Set one user's filtering level (0-4) and mark the profile custom."""
     async with get_connection() as conn:
+        await conn.execute(
+            "INSERT INTO user_filters(plex_username, enabled, profile) VALUES(?,1,'custom') "
+            "ON CONFLICT(plex_username) DO UPDATE SET profile='custom'",
+            (username,),
+        )
         await conn.execute(
             "INSERT INTO user_category_prefs(plex_username, category, level, action) VALUES(?,?,?,?) "
             "ON CONFLICT(plex_username, category) DO UPDATE SET level=excluded.level, action=excluded.action",
@@ -1168,31 +1184,43 @@ async def get_missing_user_category_prefs() -> list[dict]:
 
 
 async def backfill_user_category_prefs() -> int:
-    """Give users with prefs an explicit DEFAULT_CATEGORY_LEVEL row for every missing category.
+    """Give users with prefs an explicit row for every missing category.
 
     Before issue #77 a missing row meant Off, so a user who changed one category
-    silently stopped filtering the rest. Rows that already exist are untouched and
-    the insert is idempotent. Users with no prefs at all are left alone: an empty
-    set already means "filter everything". Returns the number of rows added.
+    silently stopped filtering the rest. The level comes from that user's profile
+    baseline (Adults by default), not the old filter-everything default. Rows that
+    already exist are untouched; the insert is idempotent. Users with no prefs at
+    all are left alone: their effective prefs already come from the profile.
     """
     missing = await get_missing_user_category_prefs()
     if not missing:
         return 0
     async with get_connection() as conn:
+        profiles = {
+            row["plex_username"]: row["profile"]
+            for row in await conn.execute_fetchall(
+                "SELECT plex_username, profile FROM user_filters"
+            )
+        }
         await conn.executemany(
             "INSERT OR IGNORE INTO user_category_prefs(plex_username, category, level, action) "
             "VALUES(?,?,?,'')",
-            [(m["plex_username"], m["category"], DEFAULT_CATEGORY_LEVEL) for m in missing],
+            [(m["plex_username"], m["category"],
+              (PROFILES.get(profiles.get(m["plex_username"])) or PROFILES["adults"])[m["category"]]["level"])
+             for m in missing],
         )
         await conn.commit()
     return len(missing)
 
 
 async def delete_user_category_prefs(username: str) -> int:
-    """Remove all category preferences for a user, reverting them to defaults."""
+    """Remove all category preferences for a user, reverting them to the Adults default."""
     async with get_connection() as conn:
         cursor = await conn.execute(
             "DELETE FROM user_category_prefs WHERE plex_username=?", (username,)
+        )
+        await conn.execute(
+            "UPDATE user_filters SET profile='adults' WHERE plex_username=?", (username,)
         )
         await conn.commit()
         return cursor.rowcount
@@ -1200,25 +1228,58 @@ async def delete_user_category_prefs(username: str) -> int:
 
 async def get_all_user_filters() -> list[dict]:
     async with get_connection() as conn:
-        rows = await conn.execute_fetchall("SELECT plex_username, enabled FROM user_filters ORDER BY plex_username")
+        rows = await conn.execute_fetchall(
+            "SELECT plex_username, enabled, profile FROM user_filters ORDER BY plex_username"
+        )
         return [dict(r) for r in rows]
 
 
 async def get_user_filter(username: str) -> dict | None:
     async with get_connection() as conn:
         row = await (await conn.execute(
-            "SELECT plex_username, enabled FROM user_filters WHERE plex_username=?", (username,)
+            "SELECT plex_username, enabled, profile FROM user_filters WHERE plex_username=?", (username,)
         )).fetchone()
         return dict(row) if row else None
 
 
-async def upsert_user_filter(username: str, enabled: bool) -> None:
+async def upsert_user_filter(username: str, enabled: bool, profile: str | None = None) -> None:
+    """Toggle filtering for a user; an explicit profile also records their assignment."""
     async with get_connection() as conn:
         await conn.execute(
-            "INSERT INTO user_filters(plex_username, enabled) VALUES(?,?) "
-            "ON CONFLICT(plex_username) DO UPDATE SET enabled=excluded.enabled",
-            (username, 1 if enabled else 0),
+            "INSERT INTO user_filters(plex_username, enabled, profile) VALUES(?,?,'adults') "
+            "ON CONFLICT(plex_username) DO UPDATE SET enabled=excluded.enabled, "
+            "profile=COALESCE(?, profile)",
+            (username, 1 if enabled else 0, profile),
         )
+        await conn.commit()
+
+
+async def set_user_profile(username: str, profile: str) -> None:
+    """Assign a profile: presets enable filtering and write their levels; custom only labels."""
+    if profile != "custom" and profile not in PROFILES:
+        raise ValueError(f"Unknown profile: {profile}")
+    async with get_connection() as conn:
+        if profile == "custom":
+            await conn.execute(
+                "INSERT INTO user_filters(plex_username, enabled, profile) VALUES(?,1,'custom') "
+                "ON CONFLICT(plex_username) DO UPDATE SET profile='custom'",
+                (username,),
+            )
+        else:
+            await conn.execute(
+                "INSERT INTO user_filters(plex_username, enabled, profile) VALUES(?,1,?) "
+                "ON CONFLICT(plex_username) DO UPDATE SET enabled=1, profile=excluded.profile",
+                (username, profile),
+            )
+            await conn.execute(
+                "DELETE FROM user_category_prefs WHERE plex_username=?", (username,)
+            )
+            await conn.executemany(
+                "INSERT INTO user_category_prefs(plex_username, category, level, action) "
+                "VALUES(?,?,?,?)",
+                [(username, category, pref["level"], pref["action"])
+                 for category, pref in PROFILES[profile].items()],
+            )
         await conn.commit()
 
 

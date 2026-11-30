@@ -6,6 +6,7 @@ import pytest
 
 from cleanplex import database as db
 from cleanplex.importers._common import CATEGORIES
+from cleanplex.user_profiles import PROFILES
 
 
 pytestmark = pytest.mark.usefixtures("setup_db")
@@ -411,7 +412,7 @@ async def test_update_bg_job_error():
 
 # ── Category pref backfill (issue #77) ─────────────────────────────────────────
 
-async def test_backfill_adds_missing_categories_at_everything():
+async def test_backfill_adds_missing_categories_at_adults_default():
     await db.upsert_user_category_pref("alice", "language", 1, "mute")
 
     added = await db.backfill_user_category_prefs()
@@ -420,7 +421,8 @@ async def test_backfill_adds_missing_categories_at_everything():
     assert added == len(CATEGORIES) - 1
     assert set(prefs) == set(CATEGORIES)
     assert prefs["language"] == {"level": 1, "action": "mute"}
-    assert all(p["level"] == 4 for c, p in prefs.items() if c != "language")
+    assert all(p["level"] == PROFILES["adults"][c]["level"]
+               for c, p in prefs.items() if c != "language")
 
 
 async def test_backfill_keeps_explicit_off_rows():
@@ -735,3 +737,36 @@ async def test_get_content_rating_counts_groups_raw_ratings(setup_db):
     await db.upsert_scan_job("c", "C", "/c", "3", "1", "M")
     rows = {r["content_rating"]: r["n"] for r in await db.get_content_rating_counts()}
     assert rows == {"eg/G": 2, "": 1}
+
+
+async def test_user_filters_default_profile_is_adults():
+    await db.upsert_user_filter("alice", True)
+    assert (await db.get_all_user_filters())[0]["profile"] == "adults"
+
+
+async def test_set_user_profile_enables_and_stores_levels():
+    await db.upsert_user_filter("alice", False)
+    await db.set_user_profile("alice", "kids")
+    record = await db.get_user_filter("alice")
+    assert record["enabled"] == 1
+    assert record["profile"] == "kids"
+    prefs = await db.get_effective_user_category_prefs("alice")
+    assert prefs["fear"]["level"] == 3
+    assert prefs["nudity"]["level"] == 4
+
+
+async def test_manual_category_edit_marks_profile_custom():
+    await db.set_user_profile("alice", "kids")
+    await db.upsert_user_category_pref("alice", "fear", 1)
+    assert (await db.get_user_filter("alice"))["profile"] == "custom"
+
+
+async def test_reset_categories_restores_adults_profile():
+    await db.set_user_profile("alice", "kids")
+    await db.delete_user_category_prefs("alice")
+    assert (await db.get_user_filter("alice"))["profile"] == "adults"
+
+
+async def test_effective_prefs_for_user_without_row_is_adults():
+    prefs = await db.get_effective_user_category_prefs("newcomer")
+    assert prefs["nudity"]["level"] == 3
