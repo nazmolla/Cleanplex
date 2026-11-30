@@ -23,7 +23,7 @@ services:
       - "7979:7979"     # Cleanplex web UI
 
   cleanplex:
-    image: ghcr.io/nazmolla/cleanplex:latest
+    image: ghcr.io/loukaniko85/cleanplex:0.2.6
     restart: unless-stopped
     network_mode: service:plex
     depends_on: [plex]

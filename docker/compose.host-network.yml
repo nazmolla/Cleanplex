@@ -4,7 +4,7 @@
 #   docker compose -f docker/compose.host-network.yml up -d
 services:
   cleanplex:
-    image: ghcr.io/nazmolla/cleanplex:latest
+    image: ghcr.io/loukaniko85/cleanplex:0.2.6
     restart: unless-stopped
     network_mode: host
     cap_add: [NET_ADMIN]

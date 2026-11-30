@@ -5,7 +5,7 @@
 # Cleanplex publishes host port 32400 itself, so clients, Plex Remote Access and apps keep working.
 services:
   cleanplex:
-    image: ghcr.io/nazmolla/cleanplex:latest
+    image: ghcr.io/loukaniko85/cleanplex:0.2.6
     restart: unless-stopped
     ports:
       - "32400:32480"   # the front door takes Plex's public port

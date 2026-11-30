@@ -1,41 +1,39 @@
-<p align="center"><img src="docs/images/hayaa-icon.png" alt="Hayaa for Plex icon" width="128"></p>
+<p align="center"><img src="docs/images/cleanplex-logo.png" alt="Cleanplex logo" width="128"></p>
 
-# Hayaa for Plex (formerly Cleanplex)
+# Cleanplex
 
-**Documentation website: https://nazmolla.github.io/Cleanplex/**
+**Repository:** https://github.com/loukaniko85/Cleanplex · **Releases:** https://github.com/loukaniko85/Cleanplex/releases
 
-> **Cleanplex is becoming Hayaa for Plex.** Only the name and look change for now: the repository, the Docker images (`ghcr.io/nazmolla/cleanplex`, `mnazmi/cleanplex`), settings and data all stay the same, and nothing needs updating. Hayaa for Plex is an independent project; it works with Plex but is not made or endorsed by Plex.
+> This is the loukaniko85 fork of [nazmolla/Cleanplex](https://github.com/nazmolla/Cleanplex). It adds VideoSkip Exchange, WhenJumpScare, filter presets and safeguards for imported segments; the front door, community sync and scanning pipeline are upstream's work. Docker images for this fork are published as `ghcr.io/loukaniko85/cleanplex`. Cleanplex is independent of Plex and is not made or endorsed by Plex.
 
 A home server service that watches your Plex streams and, for the accounts you choose, **skips or mutes** the parts of a film that contain nudity or profanity. The scenes are found ahead of time by scanning your library (or imported from skip files other people have made); at playback time it is only a database lookup.
 
-## How this fork differs from upstream
+## What this fork adds
 
-This is a clean fork of `nazmolla/Cleanplex` v0.2.5 ("Hayaa for Plex"), released as **0.2.6**. Everything upstream does — the [front door](#stream-filtering-for-every-client-front-door), Hayaa community sync, local scanning with SigLIP and the false-positive verifier, and the web UI — is unchanged. These are the only additions:
+Upstream's v0.2.5 rewrite moved filtering into an nginx front door and replaced the old sync with a community service. That made several of our earlier additions redundant, so this fork keeps only the ones that still add something. Everything upstream does — the [front door](#stream-filtering-for-every-client-front-door), community sync, local scanning with SigLIP, the false-positive verifier and the web UI — is unchanged; this fork is released as **0.2.6** and adds:
 
 - **VideoSkip Exchange as a second skip source.** Search the free [VideoSkip Exchange](https://videoskip.org/exchange/) and apply a human-graded `.skp` file from the *VideoSkip* page, or let a bounded background queue fetch missing titles. Matching prefers the IMDb/TMDB IDs Plex supplies, then title + year or show + season/episode. Nothing is mirrored. See [Importing Skip Files](#importing-skip-files).
 - **WhenJumpScare for films.** Fetch human-timed fear markers on demand from the same page; they are never cached or mirrored.
 - **Kids / Teens / Adults starter profiles.** One-click strictness levels in each user's category matrix, still fully editable. See [Users](#users-under-settings).
-- **Additive segment merging with provenance.** Overlapping same-category ranges from several sources are merged and both sources recorded in `sources`; different categories stay separate so each user's strictness still decides what fires. Hayaa claims are left untouched.
+- **Additive segment merging with provenance.** Overlapping same-category ranges from several sources are merged and both sources recorded in `sources`; different categories stay separate so each user's strictness still decides what fires. Shared claims are left untouched.
 - **Rescan keeps your imports.** A rescan only replaces detector output — imported, subtitle, manual and external segments survive.
 - **External IDs from Plex.** IMDb/TMDB IDs are stored on library sync so the external lookups above can match accurately.
 
-The image for this fork is **`ghcr.io/loukaniko85/cleanplex:0.2.6`** (also `:0.2` and `:latest`) — substitute it for `ghcr.io/nazmolla/cleanplex` in the Docker examples below. The install-script links and documentation site below still point at upstream, so they install the version *without* these additions.
+The rest of this document describes this fork. For the behavior we share with upstream, upstream's [documentation site](https://nazmolla.github.io/Cleanplex/) is still useful — but its install instructions build upstream, not this fork.
 
 ## About
 
-### What "Hayaa" means
+### What Cleanplex is for
 
-**Hayaa** (Arabic **حياء**, said *ha-YAA*) has no exact English equivalent. It is closest to *modesty*, but it means more than how someone dresses: it is the natural sense of decency that makes a person look away, lower their voice, or feel uncomfortable when something private is put on display. In Arab and Muslim cultures it is seen as a virtue, part of good character, and something parents hope to pass on to their children.
-
-The icon shows exactly that: a woman drawing her scarf across her face, the instinctive gesture of hayaa.
+Cleanplex skips or mutes the parts of a film that some viewers would rather not see or hear, using detections made on your own machine. You choose who is filtered and how strict the filter is; everyone else watches the original stream.
 
 ### The vision
 
-Films are one of the things families most enjoy together, and also one of the hardest to share: a single scene can make a whole evening uncomfortable. Hayaa for Plex exists so that people can watch what they love, with whoever they love, without that worry.
+Films are one of the things families most enjoy together, and also one of the hardest to share: a single scene can make a whole evening uncomfortable. Cleanplex exists so that people can watch what they love, with whoever they love, without that worry.
 
 - **Your home, your standards.** You decide, for each person who watches, what gets skipped or muted. Nothing is imposed, and nothing changes for viewers you do not filter.
 - **Private by design.** Your library is scanned on your own server. Titles, file names and frames never leave it.
-- **Better together.** Scanning takes hours, so servers can choose to share what they found through Hayaa community sync. The more people share, the faster everyone's library becomes watchable, and the more accurate each segment gets.
+- **Better together.** Scanning takes hours, so servers can choose to share what they found through community sync. The more people share, the faster everyone's library becomes watchable, and the more accurate each segment gets.
 - **Free and open.** No subscriptions, no accounts with a streaming service, and the code is open for anyone to read.
 
 ## How It Works
@@ -72,18 +70,13 @@ Cleanplex also writes a short **"Cleanplex scan:" block into each scanned title'
 
 ## Installation
 
-**The easy way (Windows, Mac, Linux — install on the same computer as Plex Media Server):**
+**Docker is the supported install for this fork.** The image below includes everything listed above; if you cannot use Docker, install from [source](#advanced-install-from-source). Upstream's one-line installer downloads upstream's release bundle, so it will not install this fork's features.
 
-- **Windows (PowerShell):** `irm https://nazmolla.github.io/Cleanplex/install.ps1 | iex`
-- **Mac / Linux:** `curl -fsSL https://nazmolla.github.io/Cleanplex/install.sh | sh`
-
-By default, the web UI opens only on this computer (`http://localhost:7979`) because it has no login. It also sets up the front door, so TVs, phones and Plex Web are filtered too (it asks first; the answer is yes unless you type `n`, and it opens nothing new to the internet). To allow other devices on your home network to open the web UI (anyone on the network can then change Hayaa), add `--allow-network` (`sh -s -- --allow-network`) on Mac/Linux or `$env:HAYAA_ALLOW_NETWORK="1"` before the command on Windows. Run the same command again to update; to uninstall (keeps `~/.cleanplex`), use `sh -s -- --uninstall` on Mac/Linux or `$env:HAYAA_UNINSTALL="1"` on Windows.
-
-**Recommended for NAS boxes: Docker.** Nothing to build: pick the setup that matches yours below and start the container. On Unraid it is a few clicks in Community Apps. Full guide: [Installation on the website](https://nazmolla.github.io/Cleanplex/getting-started/installation/).
+The web UI has no login and listens on `http://localhost:7979` by default; exposing it to your LAN lets anyone on the network change your settings. The [front door](#stream-filtering-for-every-client-front-door) filters TVs, phones and Plex Web through Plex's own port, so it needs no change to the UI address. Update a source install by pulling this repository and rebuilding the frontend, or a Docker install with `docker compose pull && docker compose up -d`.
 
 ### Docker (NAS, Unraid, Synology, QNAP, TrueNAS, any Docker host)
 
-The image `ghcr.io/nazmolla/cleanplex` (mirrored to Docker Hub as `mnazmi/cleanplex`) needs no manual setup. On first start it reads Plex's URL, token and certificate from Plex's config folder, starts the front door, turns enforcement on and switches Plex Relay and DLNA off (set `CLEANPLEX_CONFIGURE_PLEX=false` to leave Plex's settings alone).
+The image `ghcr.io/loukaniko85/cleanplex:0.2.6` (also tagged `:0.2` and `:latest`) needs no manual setup. On first start it reads Plex's URL, token and certificate from Plex's config folder, starts the front door, turns enforcement on and switches Plex Relay and DLNA off (set `CLEANPLEX_CONFIGURE_PLEX=false` to leave Plex's settings alone).
 
 **New setup (Plex and Cleanplex together):** set `MEDIA_PATH` (and optionally `PLEX_CONFIG`, `PUID`, `PGID`, `TZ`) in a `.env` file and run `docker compose up -d` with [docker-compose.yml](docker-compose.yml). Claim the server at `http://<host>:32400/web`; Cleanplex is at `http://<host>:7979`. Cleanplex joins Plex's network, and the host's port 32400 goes to the front door, so every client passes it.
 
@@ -91,9 +84,9 @@ The image `ghcr.io/nazmolla/cleanplex` (mirrored to Docker Hub as `mnazmi/cleanp
 
 **Plex uses host networking:** use [docker/compose.host-network.yml](docker/compose.host-network.yml). It adds an nftables rule on the host for the lifetime of the container and needs a kernel with nftables (many Synology models do not have it; use the existing-plex file there).
 
-**Unraid:** install from Community Apps (search *Cleanplex*), or add the template by hand: Docker tab, *Add Container*, template URL `https://raw.githubusercontent.com/nazmolla/unraid-templates/main/templates/cleanplex.xml` (the template lives in [nazmolla/unraid-templates](https://github.com/nazmolla/unraid-templates)). It uses host networking, as Unraid's Plex does, with `NET_ADMIN` for the redirect. Point *Plex appdata* at Plex's appdata folder and mount your media at the same path Plex uses (add one *Media* entry per Plex media mount). If your Plex is in bridge mode, use the existing-Plex compose file instead.
+**Unraid:** the Community Apps template installs upstream's image. To use this fork, copy [docker-compose.yml](docker-compose.yml) onto the host — it already points at `ghcr.io/loukaniko85/cleanplex:0.2.6` — or add a container manually with that image. Use host networking, as Unraid's Plex does, with `NET_ADMIN` for the redirect. Point *Plex appdata* at Plex's appdata folder and mount your media at the same path Plex uses (add one *Media* entry per Plex media mount). If your Plex is in bridge mode, use the existing-Plex compose file instead.
 
-**Home Assistant:** the separate [ha-cleanplex](https://github.com/nazmolla/ha-cleanplex) integration (HACS custom repository) shows scan queue, progress, streams and front door state, and has a switch to pause scanning. It only polls Cleanplex's web API.
+**Home Assistant:** upstream's [ha-cleanplex](https://github.com/nazmolla/ha-cleanplex) integration (HACS custom repository) works with this fork too — it only polls the web API. It shows scan queue, progress, streams and front door state, and can pause scanning.
 
 Rules for every layout:
 - Mount the Plex config folder read-only at `/plex-config` and set `CLEANPLEX_PLEX_DATA=/plex-config`; the container runs as that folder's owner (override with `PUID`/`PGID`).
@@ -110,7 +103,7 @@ Rules for every layout:
 #### 1. Clone the repository
 
 ```bash
-git clone https://github.com/nazmolla/Cleanplex.git
+git clone https://github.com/loukaniko85/Cleanplex.git
 cd Cleanplex
 ```
 
@@ -175,14 +168,14 @@ On Windows, run `scripts\frontdoor\install-windows.ps1` in an elevated PowerShel
 
 ## Configuration
 
-All configuration is done via the **web UI** at `http://your-server:7979/settings`, grouped into sections (Plex Connection, Users, Playback, Stream Filtering, Scan Scope & Schedule, NudeNet Detection, SigLIP Fallback, Segments, Hayaa). No config files to edit.
+All configuration is done via the **web UI** at `http://your-server:7979/settings`, grouped into sections (Plex Connection, Users, Playback, Stream Filtering, Scan Scope & Schedule, NudeNet Detection, SigLIP Fallback, Segments, Community Sync). No config files to edit.
 
 | Setting | Default | Description |
 |---|---|---|
 | Plex Server URL | — | e.g. `http://192.168.1.10:32400` |
 | Plex Token | — | Your Plex authentication token |
-| Hayaa service URL | — | Hayaa sync API, https (plain http only to this machine, for Hayaa's dev server) |
-| Hayaa sign-in URL | — | Hayaa's sign-in (OAuth) host, https |
+| Community sync service URL | — | Community sync API, https (plain http only to this machine, for the service's dev server) |
+| Community sign-in URL | — | Sign-in (OAuth) host for the community service, https |
 | Stream check interval | 5s | Longest wait between checks of Plex's active streams: stops filtered streams that bypassed the front door, updates the Dashboard, and drives fallback skipping (checks tighten near a segment) |
 | Confidence Threshold | 0.6 | NudeNet score threshold (0–1). Lower = more sensitive. |
 | NudeNet Model | 320n | `320n` is bundled and fastest; `640m` is larger and more accurate, downloaded once on first use (or pre-download it in the same section) |
@@ -393,26 +386,26 @@ Tabs (linkable with `?tab=`), and sections that can be minimised (remembered per
 - **NudeNet Detection** — Model (320n / 640m), confidence threshold, scan frame interval, detector labels, per-label thresholds
 - **SigLIP Fallback** — Enable it, threshold, per-label thresholds, consecutive frames, end-credits handling, the false-positive verifier
 - **Segments** — Merge gap, refinement step (with how many older segments still wait for refinement), minimum hits
-- **Hayaa** — Share segments with other Cleanplex servers through the Hayaa service (below)
+- **Community Sync** — Share segments with other Cleanplex servers (below)
 - Profanity wordlist and log level are stored as settings (`profanity_wordlist`, `log_level`)
 
-## Hayaa community sync
+## Community sync
 
-**Scan once, help everyone.** Scanning a film takes hours of CPU; with Hayaa, the first Cleanplex server to scan a file shares what it found, and every other server with the same file gets those segments, confirmed by more users with each sync. Hayaa is new and its library is small, so every server that joins and shares its scans makes it better for everyone. Turn it on under Settings → Community Sync (Hayaa) → **Sign in to Hayaa**. It's free, and you can unlink at any time.
+**Scan once, help everyone.** Scanning a film takes hours of CPU; with community sync, the first Cleanplex server to scan a file shares what it found, and every other server with the same file gets those segments, confirmed by more users with each sync. The shared library is still small, so every server that joins and shares its scans makes it better for everyone. Turn it on under Settings → Community Sync → **Sign in**. It's free, and you can unlink at any time.
 
-Hayaa is a shared segment service: Cleanplex servers share what their scans found, and what their users confirmed or rejected, so a title scanned once helps everyone with the same file. Only time ranges, labels and votes are sent, keyed by a fingerprint of the file; titles, file names, frames, subtitle words and your preferences (category levels, thresholds) never leave your server, and neither do segments imported from skip files.
+Community sync is a shared segment service: Cleanplex servers share what their scans found, and what their users confirmed or rejected, so a title scanned once helps everyone with the same file. Only time ranges, labels and votes are sent, keyed by a fingerprint of the file; titles, file names, frames, subtitle words and your preferences (category levels, thresholds) never leave your server, and neither do segments imported from skip files.
 
-**Signing in.** Settings → Community Sync (Hayaa) → **Sign in to Hayaa** shows a short code: open the link on any phone or computer, sign in with a passkey or an emailed code, confirm your Plex account once (it must own a Plex server and be at least 90 days old; one Hayaa account per Plex account and per server), and confirm the code. New accounts beyond Hayaa's daily limit join a waitlist and get in on a later day by signing in again. Cleanplex registers its own signing key with your account. The key and sign-in token stay in `hayaa/` in the data directory, never in the database or its backups. **Unlink** revokes this server; you can also unlink it from the Hayaa account page.
+**Signing in.** Settings → Community Sync → **Sign in** shows a short code: open the link on any phone or computer, sign in with a passkey or an emailed code, confirm your Plex account once (it must own a Plex server and be at least 90 days old; one account per Plex account and per server), and confirm the code. New accounts beyond the service's daily limit join a waitlist and get in on a later day by signing in again. Cleanplex registers its own signing key with your account. The key and sign-in token stay in the service's folder in the data directory, never in the database or its backups. **Unlink** revokes this server; you can also unlink it from the service's account page.
 
-**Syncing.** **Sync with Hayaa** sends what changed since the last sync and fetches updated titles. Turn on **Sync automatically** to do this every few hours (3 to 48); automatic syncs use at most four fifths of Hayaa's daily quota, so a manual sync always fits. When Hayaa asks to wait (busy or over quota), syncing pauses until the time it gives.
+**Syncing.** **Sync now** sends what changed since the last sync and fetches updated titles. Turn on **Sync automatically** to do this every few hours (3 to 48); automatic syncs use at most four fifths of the service's daily quota, so a manual sync always fits. When the service asks to wait (busy or over quota), syncing pauses until the time it gives.
 
 **Deleted files.** A finished scan remembers the file's fingerprint, so you can delete a file you only downloaded to scan and its scan is still shared on the next sync. Such titles are upload-only: nothing comes back for a file you no longer have. Files deleted before this change have no fingerprint and cannot be shared.
 
-**What you get back, and when.** Hayaa guards its data against people who would use it to cut scenes out of films. It returns segments only for files this server has scanned itself, after Hayaa has checked that the file is really here (Cleanplex answers by reading a few small parts of the file), and only once your account is 14 days old with 25 titles scanned. Each day's titles count against a viewing allowance (about 8 hours of runtime a day), long films arrive a part at a time at about playback speed, and times are rounded outward by a few seconds. The sync summary says how many titles were held back and why; they come on later syncs.
+**What you get back, and when.** The service guards its data against people who would use it to cut scenes out of films. It returns segments only for files this server has scanned itself, after it has checked that the file is really here (Cleanplex answers by reading a few small parts of the file), and only once your account is 14 days old with 25 titles scanned. Each day's titles count against a viewing allowance (about 8 hours of runtime a day), long films arrive a part at a time at about playback speed, and times are rounded outward by a few seconds. The sync summary says how many titles were held back and why; they come on later syncs.
 
-**What your actions share.** Marking a segment a false positive is a vote that nothing is there; to stop skipping a kind of scene, lower the viewer's category level instead (nothing is shared). Deleting your own segment withdraws your support; a relabel is a label vote. Deleting a segment that came from Hayaa only hides it here, for good.
+**What your actions share.** Marking a segment a false positive is a vote that nothing is there; to stop skipping a kind of scene, lower the viewer's category level instead (nothing is shared). Deleting your own segment withdraws your support; a relabel is a label vote. Deleting a segment that came from the shared library only hides it here, for good.
 
-**How shared segments are applied.** Nothing from Hayaa acts until it passes these checks:
+**How shared segments are applied.** Nothing from the shared library acts until it passes these checks:
 
 | Preset | Applies |
 |---|---|
@@ -424,17 +417,17 @@ Re-checks run in the scan window and look only at the shared segment's few secon
 
 Only titles made of a single file are synced.
 
-## Roadmap: beyond Plex
+## Roadmap: beyond Plex (upstream)
 
-Hayaa started on Plex, but families use other media servers too. Planned, in this order:
+These plans live in `nazmolla/Cleanplex`, not in this fork. Cleanplex started on Plex, but families use other media servers too; upstream lists them in this order:
 
 | Platform | Approach | Why this order |
 |---|---|---|
-| **Kodi** ([#242](https://github.com/nazmolla/Cleanplex/issues/242)) | Write each title's segments as a Kodi `.edl` file next to the video. Kodi reads these itself and skips (cut) or mutes (mute) with no add-on. Library scanning works on folders, so it needs no Kodi connection. | Kodi already understands `.edl`, and Hayaa already imports them; exporting is the missing half. |
+| **Kodi** ([#242](https://github.com/nazmolla/Cleanplex/issues/242)) | Write each title's segments as a Kodi `.edl` file next to the video. Kodi reads these itself and skips (cut) or mutes (mute) with no add-on. Library scanning works on folders, so it needs no Kodi connection. | Kodi already understands `.edl`, and Cleanplex already imports them; exporting is the missing half. |
 | **Jellyfin** ([#243](https://github.com/nazmolla/Cleanplex/issues/243)) | Open source. Read libraries and sessions through its API, and either send seek and mute commands like the Plex integration does, or publish segments through Jellyfin's media segments feature so its own clients skip them. | Open source and documented, so integration and testing are straightforward. |
 | **Emby** ([#244](https://github.com/nazmolla/Cleanplex/issues/244)) | Closed source since 2018, but its API is close to Jellyfin's (Jellyfin began as a fork of Emby), so most of the Jellyfin work carries over. | Builds on the Jellyfin work. |
 
-The scanning, detection, review and Hayaa community sync parts do not depend on Plex, so each new platform is mainly a new "connector": listing the library, watching playback, and skipping or muting. Follow progress, or tell us which matters most to you, on the linked issues.
+The scanning, detection, review and community sync parts do not depend on Plex, so each new platform is mainly a new "connector": listing the library, watching playback, and skipping or muting. Follow upstream progress on the linked issues.
 
 ## AI Agent (MCP) Endpoint
 
