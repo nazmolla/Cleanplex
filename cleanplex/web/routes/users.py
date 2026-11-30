@@ -6,10 +6,7 @@ import cleanplex.plex_client as plex_mod
 from ... import database as db
 from ... import events
 from ...importers._common import CATEGORIES
-from ...user_profiles import PROFILES
-
-# Kept as the name used by the legacy preset endpoint.
-FILTER_PRESETS = PROFILES
+from ...user_profiles import PROFILE_NAMES
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/api/users", tags=["users"])
@@ -17,6 +14,10 @@ router = APIRouter(prefix="/api/users", tags=["users"])
 
 class UserFilterUpdate(BaseModel):
     enabled: bool
+
+
+class ProfileUpdate(BaseModel):
+    profile: str
 
 
 @router.get("")
@@ -32,24 +33,29 @@ async def get_users():
         pass
 
     # Get DB filter settings
-    filters = {f["plex_username"]: f["enabled"] for f in await db.get_all_user_filters()}
+    filters = {f["plex_username"]: f for f in await db.get_all_user_filters()}
 
-    # Merge: if username not in DB, default enabled=True
+    # Merge: if username not in DB, filtering defaults on and the profile is Adults.
     result = []
     seen = set()
     for u in plex_users:
         name = u["username"]
         seen.add(name)
+        record = filters.get(name, {})
         result.append({
             "username": name,
             "thumb": u.get("thumb", ""),
-            "enabled": bool(filters.get(name, 1)),
+            "enabled": bool(record.get("enabled", 1)),
+            "profile": record.get("profile", "adults"),
         })
 
     # Also include any DB entries not returned by Plex
-    for name, enabled in filters.items():
+    for name, record in filters.items():
         if name not in seen:
-            result.append({"username": name, "thumb": "", "enabled": bool(enabled)})
+            result.append({
+                "username": name, "thumb": "",
+                "enabled": bool(record["enabled"]), "profile": record["profile"],
+            })
 
     return {"users": result}
 
@@ -116,24 +122,27 @@ async def reset_user_categories(username: str):
     return {"ok": True, "removed": removed}
 
 
-# Starter profiles for the per-category matrix. Levels are 0-4: level + severity
-# rank > 3 fires a segment, so 4 filters everything and 0 filters nothing.
+@router.put("/{username}/profile")
+async def set_user_profile(username: str, payload: ProfileUpdate):
+    """Assign a filtering profile; presets enable filtering and write their levels."""
+    if payload.profile not in PROFILE_NAMES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown profile {payload.profile!r}. Expected one of {', '.join(PROFILE_NAMES)}.",
+        )
+    await db.set_user_profile(username, payload.profile)
+    events.publish("users_changed", username=username)
+    return {"ok": True, "profile": payload.profile}
 
 
 @router.put("/{username}/preset/{preset}")
 async def apply_user_preset(username: str, preset: str):
-    """Apply a starter filtering profile, replacing this user's current levels."""
-    profile = FILTER_PRESETS.get(preset)
-    if profile is None:
+    """Legacy alias for the profile route."""
+    if preset not in PROFILE_NAMES:
         raise HTTPException(
             status_code=422,
-            detail=f"Unknown preset {preset!r}. Expected one of {', '.join(FILTER_PRESETS)}.",
+            detail=f"Unknown preset {preset!r}. Expected one of {', '.join(PROFILE_NAMES)}.",
         )
-    await db.delete_user_category_prefs(username)
-    for category, pref in profile.items():
-        if category in CATEGORIES:
-            await db.upsert_user_category_pref(
-                username, category, int(pref["level"]), str(pref["action"])
-            )
+    await db.set_user_profile(username, preset)
     events.publish("users_changed", username=username)
-    return {"ok": True, "preset": preset, "categories": len(profile)}
+    return {"ok": True, "preset": preset}

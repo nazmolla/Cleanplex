@@ -114,3 +114,46 @@ async def test_effective_levels_are_returned_for_unconfigured_user(http_client):
 
     assert body["uses_defaults"] is True
     assert next(c for c in body["categories"] if c["category"] == "nudity")["level"] == 3
+
+
+async def test_profile_route_applies_preset_and_enables(http_client):
+    await db.upsert_user_filter("alice", False)
+
+    resp = await http_client.put("/api/users/alice/profile", json={"profile": "teens"})
+
+    assert resp.status_code == 200
+    record = await db.get_user_filter("alice")
+    assert record["enabled"] == 1
+    assert record["profile"] == "teens"
+
+
+async def test_profile_route_rejects_unknown_profile(http_client):
+    resp = await http_client.put("/api/users/alice/profile", json={"profile": "bogus"})
+
+    assert resp.status_code == 422
+    assert await db.get_user_filter("alice") is None
+
+
+async def test_custom_profile_leaves_enabled_unchanged(http_client):
+    await db.upsert_user_filter("alice", False)
+
+    await http_client.put("/api/users/alice/profile", json={"profile": "custom"})
+
+    assert (await db.get_user_filter("alice"))["enabled"] == 0
+    assert (await db.get_user_filter("alice"))["profile"] == "custom"
+
+
+async def test_get_users_includes_profile(http_client):
+    await db.set_user_profile("alice", "kids")
+
+    users = (await http_client.get("/api/users")).json()["users"]
+
+    assert next(u for u in users if u["username"] == "alice")["profile"] == "kids"
+
+
+async def test_toggle_leaves_profile_intact(http_client):
+    await db.set_user_profile("alice", "kids")
+
+    await http_client.put("/api/users/alice", json={"enabled": False})
+
+    assert (await db.get_user_filter("alice"))["profile"] == "kids"
