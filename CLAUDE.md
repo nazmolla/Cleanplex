@@ -60,6 +60,7 @@ Every change, whatever its size, follows these rules; the only exceptions are th
 | `videoskip_service.py` | Shared VideoSkip import path: match args, cut sanity check, download/parse/store, merge |
 | `videoskip_queue.py` | Persistent auto-fetch queue: sweep, pacing, daily ceiling, retries |
 | `whenjumpscare.py` | WhenJumpScare client: TMDB id → JSON-LD jumpscare timestamps, exact-host validation. On demand only; never mirrors the catalogue |
+| `user_profiles.py` | Pure per-user profile presets (Adults default, Teens, Kids, Custom) and effective-pref resolution shared by the DB, filter engine and routes |
 | `plex_client.py` | All Plex API calls — no `plexapi` imports elsewhere |
 | `filter_engine.py` | Playback position checks and seek decisions (live skipping). Stands down for streams the proxy edited (`db.is_proxied`); seeks to the widened segment end (#185) |
 | `watcher.py` | Polling loops only — no business logic. The library pass runs every 5 min and must look titles up in chunks, never per item. The session loop also runs the enforcement backstop (stops a filtered stream that bypassed the front door, only when `enforcement_enabled`) |

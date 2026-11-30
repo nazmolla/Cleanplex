@@ -6,6 +6,10 @@ import cleanplex.plex_client as plex_mod
 from ... import database as db
 from ... import events
 from ...importers._common import CATEGORIES
+from ...user_profiles import PROFILES
+
+# Kept as the name used by the legacy preset endpoint.
+FILTER_PRESETS = PROFILES
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/api/users", tags=["users"])
@@ -114,44 +118,6 @@ async def reset_user_categories(username: str):
 
 # Starter profiles for the per-category matrix. Levels are 0-4: level + severity
 # rank > 3 fires a segment, so 4 filters everything and 0 filters nothing.
-FILTER_PRESETS: dict[str, dict[str, dict]] = {
-    "kids": {
-        "nudity": {"level": 4, "action": "skip"},
-        "sex": {"level": 4, "action": "skip"},
-        "violence": {"level": 4, "action": "skip"},
-        "language": {"level": 4, "action": "mute"},
-        "drugs": {"level": 4, "action": "skip"},
-        "fear": {"level": 3, "action": "skip"},
-        "discrimination": {"level": 4, "action": "skip"},
-        "commercial": {"level": 2, "action": "skip"},
-        "dispensable": {"level": 2, "action": "skip"},
-        "other": {"level": 4, "action": "skip"},
-    },
-    "teens": {
-        "nudity": {"level": 4, "action": "skip"},
-        "sex": {"level": 4, "action": "skip"},
-        "violence": {"level": 3, "action": "skip"},
-        "language": {"level": 3, "action": "mute"},
-        "drugs": {"level": 3, "action": "skip"},
-        "fear": {"level": 2, "action": "skip"},
-        "discrimination": {"level": 3, "action": "skip"},
-        "commercial": {"level": 2, "action": "skip"},
-        "dispensable": {"level": 2, "action": "skip"},
-        "other": {"level": 3, "action": "skip"},
-    },
-    "adults": {
-        "nudity": {"level": 3, "action": "skip"},
-        "sex": {"level": 3, "action": "skip"},
-        "violence": {"level": 2, "action": "skip"},
-        "language": {"level": 2, "action": "mute"},
-        "drugs": {"level": 0, "action": ""},
-        "fear": {"level": 0, "action": ""},
-        "discrimination": {"level": 2, "action": "skip"},
-        "commercial": {"level": 2, "action": "skip"},
-        "dispensable": {"level": 0, "action": ""},
-        "other": {"level": 2, "action": "skip"},
-    },
-}
 
 
 @router.put("/{username}/preset/{preset}")
