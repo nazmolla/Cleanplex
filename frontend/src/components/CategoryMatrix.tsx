@@ -3,6 +3,7 @@ import { api } from '../api/client'
 import { useLiveRefresh } from '../api/events'
 import { RotateCcw, Volume2, SkipForward } from 'lucide-react'
 import { useT, type TranslationKey } from '../i18n'
+import { toast } from './Toast'
 
 interface CategoryPref {
   category: string
@@ -125,6 +126,25 @@ export default function CategoryMatrix({ username, enabled }: Props) {
     }
   }
 
+  const [applyingPreset, setApplyingPreset] = useState('')
+
+  const applyPreset = async (preset: 'kids' | 'teens' | 'adults') => {
+    setApplyingPreset(preset)
+    setError('')
+    try {
+      await api.put(`/api/users/${encodeURIComponent(username)}/preset/${preset}`, {})
+      const fresh = await api.get<CategoriesResponse>(
+        `/api/users/${encodeURIComponent(username)}/categories`,
+      )
+      setData(fresh)
+      toast.success(`Applied the ${preset} profile.`)
+    } catch {
+      setError(t('cat_save_error'))
+    } finally {
+      setApplyingPreset('')
+    }
+  }
+
   const reset = async () => {
     await api.delete(`/api/users/${encodeURIComponent(username)}/categories`)
     const fresh = await api.get<CategoriesResponse>(
@@ -156,6 +176,21 @@ export default function CategoryMatrix({ username, enabled }: Props) {
             <RotateCcw size={12} /> {t('common_reset')}
           </button>
         )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 px-5 py-3 border-b border-hayaa-border">
+        <span className="text-xs text-muted">Start from a profile:</span>
+        {(['kids', 'teens', 'adults'] as const).map(preset => (
+          <button
+            key={preset}
+            onClick={() => applyPreset(preset)}
+            disabled={!!applyingPreset}
+            className="text-xs capitalize rounded-full border border-hayaa-border px-2.5 py-1 text-gray-300 hover:border-hayaa-gold/50 hover:text-hayaa-gold disabled:opacity-50"
+          >
+            {applyingPreset === preset ? 'Applying…' : preset}
+          </button>
+        ))}
+        <span className="text-[11px] text-faint">Replaces this user&apos;s levels.</span>
       </div>
 
       {/* The levels, spelled out, so nobody has to work out level + severity > 4. */}

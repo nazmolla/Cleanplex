@@ -1,5 +1,5 @@
 import { NavLink } from 'react-router-dom'
-import { LayoutDashboard, Film, BarChart2, Settings } from 'lucide-react'
+import { LayoutDashboard, Film, Sparkles, BarChart2, Settings } from 'lucide-react'
 import { Toaster } from './Toast'
 import { useT } from '../i18n'
 import HayaaBanner from './HayaaBanner'
@@ -11,6 +11,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   const nav = [
     { to: '/', icon: LayoutDashboard, label: t('nav_dashboard') },
     { to: '/browse', icon: Film, label: t('nav_browse') },
+    { to: '/videoskip', icon: Sparkles, label: 'VideoSkip' },
     { to: '/analytics', icon: BarChart2, label: t('nav_analytics') },
     { to: '/settings', icon: Settings, label: t('nav_settings') },
   ]
@@ -48,7 +49,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           ))}
         </nav>
         <div className="p-3 border-t border-hayaa-border">
-          <div className="px-1 text-xs text-muted">v0.2.5</div>
+          <div className="px-1 text-xs text-muted">v0.2.6</div>
         </div>
       </aside>
 

@@ -85,6 +85,24 @@ async def delete_segments_for_version(version_id: int) -> int:
     return deleted
 
 
+async def delete_generated_segments_for_guid(plex_guid: str) -> int:
+    """Delete detector segments (and their files) for a title, keeping imports and subtitles."""
+    refs = await db.get_generated_segment_file_refs_for_guid(plex_guid)
+    deleted = await db.delete_generated_segments_for_guid(plex_guid)
+    if refs:
+        await remove_files(refs)
+    return deleted
+
+
+async def delete_generated_segments_for_version(version_id: int) -> int:
+    """Delete detector segments (and their files) for one version, keeping other sources."""
+    refs = await db.get_generated_segment_file_refs_for_version(version_id)
+    deleted = await db.delete_generated_segments_for_version(version_id)
+    if refs:
+        await remove_files(refs)
+    return deleted
+
+
 def _sweep_directory(directory: Path, referenced: set[str], grace_s: float) -> tuple[int, int]:
     """Delete files in *directory* that are not in *referenced* and are older than *grace_s*."""
     if not directory.is_dir():

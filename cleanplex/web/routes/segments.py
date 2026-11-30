@@ -194,6 +194,7 @@ async def sync_library(library_id: str):
                 "content_rating": i.content_rating, "media_type": i.media_type, "year": i.year,
                 "show_guid": i.show_guid, "show_rating_key": i.show_rating_key,
                 "part_files": json.dumps(i.part_files), "duration_ms": i.duration_ms,
+                "imdb_id": getattr(i, "imdb_id", ""), "tmdb_id": getattr(i, "tmdb_id", ""),
                 "versions": _versions_payload(i),
             }
             for i in file_items if i.plex_guid not in existing_guids

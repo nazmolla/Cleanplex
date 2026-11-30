@@ -850,13 +850,15 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
             _current_versions[vid] = plex_guid
     # Fresh scan run: clear prior segments for this version only so retries/re-scans do not duplicate
     # and sibling versions' segments remain intact.
+    # Clear only detector output. Imported skip files, subtitles and manual marks
+    # cannot be recreated by a scan, so they must survive it.
     deleted = (
-        await segment_files.delete_segments_for_version(vid)
+        await segment_files.delete_generated_segments_for_version(vid)
         if vid is not None
-        else await segment_files.delete_segments_for_guid(plex_guid)
+        else await segment_files.delete_generated_segments_for_guid(plex_guid)
     )
     if deleted:
-        logger.info("Cleared %d previous segment(s) for %s", deleted, title)
+        logger.info("Cleared %d previous detector segment(s) for %s", deleted, title)
         events.publish("segments_changed", guid=plex_guid)
     await db.update_scan_job_status(plex_guid, "scanning", progress=0.0, version_id=vid)
     logger.info("Scanning: %s (%d part(s))", title, len(all_parts))

@@ -9,6 +9,17 @@ from cleanplex import database as db
 pytestmark = pytest.mark.usefixtures("setup_db")
 
 
+async def test_preset_applies_a_starter_profile(http_client):
+    resp = await http_client.put("/api/users/alice/preset/kids")
+
+    assert resp.status_code == 200
+    body = (await http_client.get("/api/users/alice/categories")).json()
+    levels = {c["category"]: c["level"] for c in body["categories"]}
+    assert levels["nudity"] == 4
+    assert levels["sex"] == 4
+    assert levels["fear"] == 3
+
+
 async def test_new_user_renders_at_the_inherited_defaults(http_client):
     """No stored prefs means 'filter everything', so controls show full strictness."""
     resp = await http_client.get("/api/users/alice/categories")

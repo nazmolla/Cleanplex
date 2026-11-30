@@ -110,3 +110,64 @@ async def reset_user_categories(username: str):
     removed = await db.delete_user_category_prefs(username)
     events.publish("users_changed", username=username)
     return {"ok": True, "removed": removed}
+
+
+# Starter profiles for the per-category matrix. Levels are 0-4: level + severity
+# rank > 3 fires a segment, so 4 filters everything and 0 filters nothing.
+FILTER_PRESETS: dict[str, dict[str, dict]] = {
+    "kids": {
+        "nudity": {"level": 4, "action": "skip"},
+        "sex": {"level": 4, "action": "skip"},
+        "violence": {"level": 4, "action": "skip"},
+        "language": {"level": 4, "action": "mute"},
+        "drugs": {"level": 4, "action": "skip"},
+        "fear": {"level": 3, "action": "skip"},
+        "discrimination": {"level": 4, "action": "skip"},
+        "commercial": {"level": 2, "action": "skip"},
+        "dispensable": {"level": 2, "action": "skip"},
+        "other": {"level": 4, "action": "skip"},
+    },
+    "teens": {
+        "nudity": {"level": 4, "action": "skip"},
+        "sex": {"level": 4, "action": "skip"},
+        "violence": {"level": 3, "action": "skip"},
+        "language": {"level": 3, "action": "mute"},
+        "drugs": {"level": 3, "action": "skip"},
+        "fear": {"level": 2, "action": "skip"},
+        "discrimination": {"level": 3, "action": "skip"},
+        "commercial": {"level": 2, "action": "skip"},
+        "dispensable": {"level": 2, "action": "skip"},
+        "other": {"level": 3, "action": "skip"},
+    },
+    "adults": {
+        "nudity": {"level": 3, "action": "skip"},
+        "sex": {"level": 3, "action": "skip"},
+        "violence": {"level": 2, "action": "skip"},
+        "language": {"level": 2, "action": "mute"},
+        "drugs": {"level": 0, "action": ""},
+        "fear": {"level": 0, "action": ""},
+        "discrimination": {"level": 2, "action": "skip"},
+        "commercial": {"level": 2, "action": "skip"},
+        "dispensable": {"level": 0, "action": ""},
+        "other": {"level": 2, "action": "skip"},
+    },
+}
+
+
+@router.put("/{username}/preset/{preset}")
+async def apply_user_preset(username: str, preset: str):
+    """Apply a starter filtering profile, replacing this user's current levels."""
+    profile = FILTER_PRESETS.get(preset)
+    if profile is None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown preset {preset!r}. Expected one of {', '.join(FILTER_PRESETS)}.",
+        )
+    await db.delete_user_category_prefs(username)
+    for category, pref in profile.items():
+        if category in CATEGORIES:
+            await db.upsert_user_category_pref(
+                username, category, int(pref["level"]), str(pref["action"])
+            )
+    events.publish("users_changed", username=username)
+    return {"ok": True, "preset": preset, "categories": len(profile)}

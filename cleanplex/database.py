@@ -231,6 +231,25 @@ CREATE TABLE IF NOT EXISTS bg_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_bg_jobs_status ON bg_jobs(status, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS videoskip_queue (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    plex_guid    TEXT    NOT NULL UNIQUE,
+    title        TEXT    DEFAULT '',
+    status       TEXT    DEFAULT 'queued',
+    attempts     INTEGER DEFAULT 0,
+    last_error   TEXT    DEFAULT '',
+    skip_id      TEXT    DEFAULT '',
+    imported     INTEGER DEFAULT 0,
+    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_videoskip_queue_status ON videoskip_queue(status, created_at);
+
+CREATE TABLE IF NOT EXISTS videoskip_usage (
+    day  TEXT PRIMARY KEY,
+    used INTEGER DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS plex_markers (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     plex_guid      TEXT    NOT NULL,
@@ -506,6 +525,10 @@ async def init_db() -> None:
         # Catch only the specific OperationalError SQLite raises for duplicate columns;
         # any other error (e.g. corrupt DB, permission failure) is re-raised immediately.
         migrations = [
+            # External IDs used by VideoSkip and WhenJumpScare lookups. Old rows have
+            # empty values; a library sync backfills them via refresh metadata.
+            "ALTER TABLE scan_jobs ADD COLUMN imdb_id TEXT DEFAULT ''",
+            "ALTER TABLE scan_jobs ADD COLUMN tmdb_id TEXT DEFAULT ''",
             # Labels a user corrected a segment to (verdict 'relabeled'); `labels` keeps
             # what the detector said, so the pair is a confusion sample (#125).
             "ALTER TABLE segment_feedback ADD COLUMN corrected_labels TEXT DEFAULT ''",
@@ -574,6 +597,9 @@ async def init_db() -> None:
             # Version foreign keys (#233) on per-version tables.
             "ALTER TABLE segments ADD COLUMN version_id INTEGER DEFAULT 0",
             "CREATE INDEX IF NOT EXISTS idx_segments_version ON segments(version_id)",
+            # Provenance of a merged segment: comma-separated sources. `source`
+            # stays the primary source; both are checked by coverage queries.
+            "ALTER TABLE segments ADD COLUMN sources TEXT DEFAULT ''",
             "ALTER TABLE removed_segments ADD COLUMN version_id INTEGER DEFAULT 0",
             "CREATE INDEX IF NOT EXISTS idx_removed_segments_version ON removed_segments(version_id)",
             "ALTER TABLE segment_feedback ADD COLUMN version_id INTEGER DEFAULT 0",
@@ -1115,6 +1141,16 @@ async def upsert_user_category_pref(username: str, category: str, level: int, ac
         await conn.commit()
 
 
+async def get_strict_categories(min_level: int = 2) -> list[str]:
+    """Categories any user filters strictly; used to rank external skip files."""
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT DISTINCT category FROM user_category_prefs WHERE level >= ?",
+            (min_level,),
+        )
+        return [row["category"] for row in rows]
+
+
 async def get_missing_user_category_prefs() -> list[dict]:
     """Return [{"plex_username", "category"}] for categories a user with prefs has no row for."""
     values = ",".join("(?)" for _ in CATEGORIES)
@@ -1542,6 +1578,184 @@ async def get_segment_file_refs_for_version(version_id: int) -> list[tuple[int, 
             "SELECT id, COALESCE(thumbnail_path, '') FROM segments WHERE version_id=?", (version_id,)
         )
         return [(r[0], r[1]) for r in rows]
+
+
+GENERATED_SOURCES = ("scanner", "siglip")
+
+
+async def get_generated_segment_file_refs_for_guid(plex_guid: str) -> list[tuple[int, str]]:
+    """Return file refs for detector segments of a title (imports are excluded)."""
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT id, COALESCE(thumbnail_path, '') FROM segments "
+            "WHERE plex_guid=? AND source IN (?,?)",
+            (plex_guid, *GENERATED_SOURCES),
+        )
+        return [(row[0], row[1]) for row in rows]
+
+
+async def get_generated_segment_file_refs_for_version(version_id: int) -> list[tuple[int, str]]:
+    """Return file refs for detector segments of one media version."""
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT id, COALESCE(thumbnail_path, '') FROM segments "
+            "WHERE version_id=? AND source IN (?,?)",
+            (version_id, *GENERATED_SOURCES),
+        )
+        return [(row[0], row[1]) for row in rows]
+
+
+async def delete_generated_segments_for_guid(plex_guid: str) -> int:
+    """Delete only NudeNet/SigLIP rows for a title; imports and subtitles survive a rescan."""
+    async with get_connection() as conn:
+        cursor = await conn.execute(
+            "DELETE FROM segments WHERE plex_guid=? AND source IN (?,?)",
+            (plex_guid, *GENERATED_SOURCES),
+        )
+        await conn.commit()
+        return cursor.rowcount
+
+
+async def delete_generated_segments_for_version(version_id: int) -> int:
+    """Delete only NudeNet/SigLIP rows for one media version."""
+    async with get_connection() as conn:
+        cursor = await conn.execute(
+            "DELETE FROM segments WHERE version_id=? AND source IN (?,?)",
+            (version_id, *GENERATED_SOURCES),
+        )
+        await conn.commit()
+        return cursor.rowcount
+
+
+_SEVERITY_RANK = {"minimal": 0, "low": 1, "medium": 2, "high": 3}
+
+
+def _source_priority(source: str) -> int:
+    if source == "manual":
+        return 5
+    if source.startswith(("videoskip:", "whenjumpscare:")) or source in ("skp", "edl", "mcf", "paste"):
+        return 4
+    if source == "subtitles":
+        return 3
+    if source in ("scanner", "siglip"):
+        return 2
+    return 1
+
+
+async def merge_segments_for_guid(plex_guid: str, gap_ms: int = 250) -> int:
+    """Merge overlapping same-category segments from several sources.
+
+    Cross-category overlaps are kept because per-user strictness is category based.
+    Hayaa claims are left untouched: merging them would break claim mapping.
+    Returns the number of duplicate rows removed.
+    """
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT * FROM segments WHERE plex_guid=? AND " + _ACTIVE +
+            " AND COALESCE(hayaa_claim_id, '')='' ORDER BY start_ms, end_ms",
+            (plex_guid,),
+        )
+
+    groups: dict[tuple, list[dict]] = {}
+    for row in rows:
+        item = dict(row)
+        key = (
+            item.get("version_id") or 0,
+            item.get("category") or "other",
+            item.get("action") or "skip",
+            item.get("channel") or "both",
+            item.get("language") or "",
+        )
+        groups.setdefault(key, []).append(item)
+
+    merged: list[dict] = []
+    for group in groups.values():
+        group.sort(key=lambda row: (int(row["start_ms"]), int(row["end_ms"])))
+        index = 0
+        while index < len(group):
+            item = group[index]
+            current = {
+                "ids": [item["id"]],
+                "start_ms": int(item["start_ms"]),
+                "end_ms": int(item["end_ms"]),
+                "confidence": float(item.get("confidence") or 0),
+                "labels": set(filter(None, (item.get("labels") or "").split(","))),
+                "sources": set(
+                    filter(None, (item.get("sources") or item.get("source") or "").split(","))
+                ),
+                "severity": item.get("severity") or "high",
+                "source": item.get("source") or "scanner",
+            }
+            next_index = index + 1
+            while (
+                next_index < len(group)
+                and int(group[next_index]["start_ms"]) <= current["end_ms"] + gap_ms
+            ):
+                other = group[next_index]
+                current["ids"].append(other["id"])
+                current["start_ms"] = min(current["start_ms"], int(other["start_ms"]))
+                current["end_ms"] = max(current["end_ms"], int(other["end_ms"]))
+                current["confidence"] = max(
+                    current["confidence"], float(other.get("confidence") or 0)
+                )
+                current["labels"].update(
+                    filter(None, (other.get("labels") or "").split(","))
+                )
+                current["sources"].update(
+                    filter(None, (other.get("sources") or other.get("source") or "").split(","))
+                )
+                if _SEVERITY_RANK.get(other.get("severity"), 2) > _SEVERITY_RANK.get(
+                    current["severity"], 2
+                ):
+                    current["severity"] = other.get("severity") or "high"
+                if _source_priority(other.get("source") or "") > _source_priority(
+                    current["source"]
+                ):
+                    current["source"] = other.get("source") or current["source"]
+                next_index += 1
+            merged.append(current)
+            index = next_index
+
+    removed = sum(len(row["ids"]) - 1 for row in merged)
+    if not removed:
+        return 0
+
+    async with get_connection() as conn:
+        for row in merged:
+            primary = max(
+                row["ids"],
+                key=lambda segment_id: (
+                    _source_priority(
+                        next(
+                            (source["source"] for source in rows if source["id"] == segment_id),
+                            "",
+                        )
+                    ),
+                    -segment_id,
+                ),
+            )
+            await conn.execute(
+                "UPDATE segments SET start_ms=?, end_ms=?, confidence=?, labels=?, "
+                "severity=?, source=?, sources=? WHERE id=?",
+                (
+                    row["start_ms"],
+                    row["end_ms"],
+                    row["confidence"],
+                    ",".join(sorted(row["labels"])),
+                    row["severity"],
+                    row["source"],
+                    ",".join(sorted(row["sources"], key=lambda source: (-_source_priority(source), source))),
+                    primary,
+                ),
+            )
+            extras = [segment_id for segment_id in row["ids"] if segment_id != primary]
+            if extras:
+                placeholders = ",".join("?" * len(extras))
+                await conn.execute(
+                    f"DELETE FROM segments WHERE id IN ({placeholders})", extras
+                )
+        await conn.commit()
+    return removed
 
 
 async def get_referenced_thumbnail_paths() -> set[str]:
@@ -1986,10 +2200,10 @@ async def insert_segment(
             vid = int(vrow["id"]) if vrow else 0
         cursor = await conn.execute(
             "INSERT INTO segments(plex_guid, version_id, title, start_ms, end_ms, confidence, thumbnail_path, "
-            "labels, category, severity, action, channel, source, detector, thumbnail_ms, false_positive) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "labels, category, severity, action, channel, source, sources, detector, thumbnail_ms, false_positive) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (plex_guid, vid, title, start_ms, end_ms, confidence, thumbnail_path, labels,
-             category, severity, action, channel, source, detector, thumbnail_ms, false_positive),
+             category, severity, action, channel, source, source, detector, thumbnail_ms, false_positive),
         )
         segment_id = cursor.lastrowid
         # A rescan rewrites segments, so a window the user already marked as a false
@@ -2042,8 +2256,8 @@ async def insert_segments_bulk(
             vid = int(vrow["id"]) if vrow else 0
         await conn.executemany(
             "INSERT INTO segments(plex_guid, version_id, title, start_ms, end_ms, confidence, "
-            "labels, category, severity, action, channel, language, source) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "labels, category, severity, action, channel, language, source, sources) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [
                 (
                     plex_guid,
@@ -2058,6 +2272,7 @@ async def insert_segments_bulk(
                     seg.get("action", "skip"),
                     seg.get("channel", "both"),
                     seg.get("language", ""),
+                    source,
                     source,
                 )
                 for seg in segments
@@ -2561,14 +2776,16 @@ async def upsert_scan_job(
     resolution: str = "",
     file_size: int = 0,
     part_ids: str = "",
+    imdb_id: str = "",
+    tmdb_id: str = "",
 ) -> None:
     """Insert a scan job if missing and ensure it has at least one title_versions row."""
     async with get_connection() as conn:
         await conn.execute(
             "INSERT OR IGNORE INTO scan_jobs"
-            "(plex_guid, title, file_path, part_files, rating_key, library_id, library_title, content_rating, media_type, year, show_guid, show_rating_key, duration_ms) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (plex_guid, title, file_path, part_files, rating_key, library_id, library_title, content_rating, media_type, year, show_guid, show_rating_key, duration_ms),
+            "(plex_guid, title, file_path, part_files, rating_key, library_id, library_title, content_rating, media_type, year, show_guid, show_rating_key, duration_ms, imdb_id, tmdb_id) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (plex_guid, title, file_path, part_files, rating_key, library_id, library_title, content_rating, media_type, year, show_guid, show_rating_key, duration_ms, imdb_id, tmdb_id),
         )
         has_v = await (await conn.execute(
             "SELECT 1 FROM title_versions WHERE plex_guid=? LIMIT 1", (plex_guid,)
@@ -4801,3 +5018,422 @@ async def get_community_false_positives(limit: int = 200) -> list[dict]:
             (limit,),
         )
     return [dict(r) for r in rows]
+async def get_videoskip_coverage() -> dict:
+    """Return segment coverage totals and a per-library breakdown.
+
+    "without_segments" is the safe bulk-fetch target: a title that already has
+    scanner segments is left alone, because layering a second source over the
+    same ranges would duplicate them. "without_videoskip" is reported separately
+    so the UI can show human-graded coverage without implying those titles are
+    unfiltered.
+    """
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            """
+            SELECT
+                j.library_id AS library_id,
+                COALESCE(NULLIF(MAX(j.library_title), ''), 'Unknown') AS library_title,
+                COUNT(*) AS total,
+                SUM(CASE WHEN EXISTS (
+                    SELECT 1 FROM segments s WHERE s.plex_guid = j.plex_guid
+                ) THEN 1 ELSE 0 END) AS with_segments,
+                SUM(CASE WHEN EXISTS (
+                    SELECT 1 FROM segments s
+                    WHERE s.plex_guid = j.plex_guid
+                      AND (s.source LIKE 'videoskip:%' OR s.sources LIKE '%videoskip:%')
+                ) THEN 1 ELSE 0 END) AS with_videoskip
+            FROM scan_jobs j
+            WHERE COALESCE(j.ignored, 0) = 0
+            GROUP BY j.library_id
+            ORDER BY library_title COLLATE NOCASE
+            """
+        )
+
+    totals = {
+        "total": 0,
+        "with_segments": 0,
+        "with_videoskip": 0,
+        "without_segments": 0,
+        "without_videoskip": 0,
+    }
+    libraries: list[dict] = []
+    for row in rows:
+        count = int(row["total"] or 0)
+        with_segments = int(row["with_segments"] or 0)
+        with_videoskip = int(row["with_videoskip"] or 0)
+        entry = {
+            "library_id": row["library_id"],
+            "library_title": row["library_title"],
+            "total": count,
+            "with_segments": with_segments,
+            "with_videoskip": with_videoskip,
+            "without_segments": count - with_segments,
+            "without_videoskip": count - with_videoskip,
+        }
+        libraries.append(entry)
+        for key in totals:
+            totals[key] += entry[key]
+    return {**totals, "libraries": libraries}
+
+async def get_guids_without_videoskip(
+    limit: int = 25,
+    library_id: str | None = None,
+    library_ids: list[str] | None = None,
+    max_attempts: int = 2,
+) -> list[str]:
+    """Return guids of non-ignored titles that the queue has not resolved yet.
+
+    Titles already resolved by the queue (`done`, `no_match`, `skipped`) and
+    titles that failed at the attempt ceiling are excluded. Without that
+    exclusion every sweep returned the same oldest no-match rows, spent its whole
+    batch re-refusing them, and could never reach the rest of a large library —
+    the "head clog". Oldest titles still come first so the sweep walks the
+    library in creation order.
+    """
+    sql = """
+        SELECT j.plex_guid
+        FROM scan_jobs j
+        LEFT JOIN videoskip_queue q ON q.plex_guid = j.plex_guid
+        WHERE COALESCE(j.ignored, 0) = 0
+          AND (q.plex_guid IS NULL OR (q.status = 'failed' AND q.attempts < ?))
+          AND NOT EXISTS (
+              SELECT 1 FROM segments s
+              WHERE s.plex_guid = j.plex_guid
+                AND (s.source LIKE 'videoskip:%' OR s.sources LIKE '%videoskip:%')
+          )
+    """
+    params: list = [max(1, int(max_attempts))]
+    if library_id:
+        sql += " AND j.library_id = ?"
+        params.append(library_id)
+    elif library_ids:
+        placeholders = ",".join("?" * len(library_ids))
+        sql += f" AND j.library_id IN ({placeholders})"
+        params.extend(library_ids)
+    sql += " ORDER BY j.created_at ASC, j.id ASC LIMIT ?"
+    params.append(max(1, int(limit)))
+
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(sql, params)
+        return [row["plex_guid"] for row in rows]
+
+async def count_videoskip_segments_for_guid(plex_guid: str) -> int:
+    """Return the number of VideoSkip-sourced segments stored for a title."""
+    async with get_connection() as conn:
+        row = await (await conn.execute(
+            "SELECT COUNT(*) FROM segments WHERE plex_guid=? "
+            "AND (source LIKE 'videoskip:%' OR sources LIKE '%videoskip:%')",
+            (plex_guid,),
+        )).fetchone()
+        return int(row[0]) if row else 0
+
+async def enqueue_videoskip_job(
+    plex_guid: str, title: str, max_attempts: int = 2, force: bool = False
+) -> bool:
+    """Queue a title for an automatic VideoSkip lookup.
+
+    Terminal successes and no-match results are not retried unless `force` is
+    set. Failed jobs are retried while their attempt count is below the limit.
+    Returns True when the title is now queued.
+    """
+    async with get_connection() as conn:
+        # BEGIN IMMEDIATE serialises this check-then-act. The sweep and the manual
+        # "queue missing" endpoint can enqueue the same guid concurrently; without
+        # it both observe "no row" and the second INSERT raises IntegrityError,
+        # which an HTTP caller would see as a 500 mid-loop.
+        await conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = await (await conn.execute(
+                "SELECT status, attempts FROM videoskip_queue WHERE plex_guid=?",
+                (plex_guid,),
+            )).fetchone()
+
+            if row is None:
+                await conn.execute(
+                    "INSERT INTO videoskip_queue(plex_guid, title) VALUES(?, ?)",
+                    (plex_guid, title),
+                )
+                await conn.commit()
+                return True
+
+            status = row["status"]
+            attempts = int(row["attempts"] or 0)
+            if status in ("queued", "running"):
+                await conn.commit()
+                return False
+            if not force:
+                if status in ("done", "no_match", "skipped"):
+                    await conn.commit()
+                    return False
+                if status == "failed" and attempts >= max_attempts:
+                    await conn.commit()
+                    return False
+
+            cursor = await conn.execute(
+                "UPDATE videoskip_queue SET status='queued', title=?, "
+                "attempts=CASE WHEN ? THEN 0 ELSE attempts END, "
+                "last_error='', updated_at=CURRENT_TIMESTAMP "
+                "WHERE plex_guid=? AND status NOT IN ('queued', 'running')",
+                (title, 1 if force else 0, plex_guid),
+            )
+            await conn.commit()
+            # rowcount 0 means a worker claimed the row between BEGIN IMMEDIATE
+            # and the UPDATE on another connection; it is already queued/running.
+            return cursor.rowcount > 0
+        except aiosqlite.IntegrityError:
+            await conn.rollback()
+            return False
+        except BaseException:
+            await conn.rollback()
+            raise
+
+async def claim_next_videoskip_job() -> dict | None:
+    """Atomically move the oldest queued job to running and return it."""
+    async with get_connection() as conn:
+        row = await (await conn.execute(
+            "SELECT * FROM videoskip_queue WHERE status='queued' "
+            "ORDER BY created_at, id LIMIT 1"
+        )).fetchone()
+        if row is None:
+            return None
+
+        cursor = await conn.execute(
+            "UPDATE videoskip_queue SET status='running', attempts=attempts+1, "
+            "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='queued'",
+            (row["id"],),
+        )
+        await conn.commit()
+        if cursor.rowcount != 1:
+            return None
+
+        job = dict(row)
+        job["status"] = "running"
+        job["attempts"] = int(row["attempts"] or 0) + 1
+        return job
+
+async def finish_videoskip_job(
+    queue_id: int,
+    status: str,
+    *,
+    skip_id: str = "",
+    imported: int = 0,
+    error: str = "",
+) -> None:
+    """Record the terminal state of one queue item."""
+    async with get_connection() as conn:
+        await conn.execute(
+            "UPDATE videoskip_queue SET status=?, skip_id=?, imported=?, "
+            "last_error=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (status, skip_id, imported, error[:500], queue_id),
+        )
+        await conn.commit()
+
+def _usage_day() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
+
+async def reserve_videoskip_attempts(count: int, limit: int) -> int:
+    """Reserve up to `count` Exchange attempts under a daily ceiling.
+
+    A limit <= 0 means unlimited. Returns the number actually granted. The
+    reservation is atomic so a manual bulk fetch and the queue cannot both spend
+    the last slot.
+    """
+    if count <= 0:
+        return 0
+    if limit <= 0:
+        return count
+
+    day = _usage_day()
+    async with get_connection() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        row = await (await conn.execute(
+            "SELECT used FROM videoskip_usage WHERE day=?", (day,)
+        )).fetchone()
+        used = int(row[0]) if row else 0
+        granted = min(count, max(0, limit - used))
+        if granted:
+            await conn.execute(
+                "INSERT INTO videoskip_usage(day, used) VALUES(?, ?) "
+                "ON CONFLICT(day) DO UPDATE SET used=used+excluded.used",
+                (day, granted),
+            )
+        await conn.commit()
+    return granted
+
+async def get_videoskip_daily_used() -> int:
+    """Return today's reserved Exchange attempts (UTC day)."""
+    async with get_connection() as conn:
+        row = await (await conn.execute(
+            "SELECT used FROM videoskip_usage WHERE day=?", (_usage_day(),)
+        )).fetchone()
+        return int(row[0]) if row else 0
+
+async def requeue_videoskip_job(queue_id: int) -> None:
+    """Return a claimed job to the queue without consuming an attempt."""
+    async with get_connection() as conn:
+        await conn.execute(
+            "UPDATE videoskip_queue SET status='queued', "
+            "attempts=MAX(0, attempts-1), updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (queue_id,),
+        )
+        await conn.commit()
+
+async def get_videoskip_queue_status() -> dict:
+    """Return queue counts, daily usage, current job and recent history."""
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT status, COUNT(*) AS cnt FROM videoskip_queue GROUP BY status"
+        )
+        counts = {row["status"]: int(row["cnt"]) for row in rows}
+
+        daily = await (await conn.execute(
+            "SELECT used FROM videoskip_usage WHERE day=?", (_usage_day(),)
+        )).fetchone()
+
+        current = await (await conn.execute(
+            "SELECT plex_guid, title FROM videoskip_queue "
+            "WHERE status='running' ORDER BY updated_at DESC LIMIT 1"
+        )).fetchone()
+
+        recent_rows = await conn.execute_fetchall(
+            "SELECT title, status, skip_id, imported, last_error, updated_at "
+            "FROM videoskip_queue WHERE status NOT IN ('queued') "
+            "ORDER BY updated_at DESC LIMIT 8"
+        )
+
+    auto_fetch = (await get_setting("videoskip_auto_fetch", "0")) == "1"
+    paused = (await get_setting("videoskip_queue_paused", "0")) == "1"
+    try:
+        daily_limit = int(await get_setting("videoskip_auto_daily_limit", "50") or 50)
+    except ValueError:
+        daily_limit = 50
+
+    return {
+        "auto_fetch": auto_fetch,
+        "paused": paused,
+        "queued": counts.get("queued", 0),
+        "running": counts.get("running", 0),
+        "done": counts.get("done", 0),
+        "no_match": counts.get("no_match", 0),
+        "failed": counts.get("failed", 0),
+        "skipped": counts.get("skipped", 0),
+        "total": sum(counts.values()),
+        "daily_used": int(daily[0]) if daily else 0,
+        "daily_limit": daily_limit,
+        "current": dict(current) if current else None,
+        "recent": [dict(row) for row in recent_rows],
+    }
+
+async def requeue_videoskip_skipped(reason_prefix: str | None = None) -> int:
+    """Requeue terminal `skipped` rows after a policy or ignore change.
+
+    `skipped` is normally terminal so a sweep does not retry an ignored title
+    forever. When the user un-ignores it or re-enables its library, those rows
+    need a way back in.
+    """
+    sql = (
+        "UPDATE videoskip_queue SET status='queued', attempts=0, last_error='', "
+        "updated_at=CURRENT_TIMESTAMP WHERE status='skipped'"
+    )
+    params: list = []
+    if reason_prefix:
+        sql += " AND last_error LIKE ?"
+        params.append(f"{reason_prefix}%")
+    async with get_connection() as conn:
+        cursor = await conn.execute(sql, params)
+        await conn.commit()
+        return cursor.rowcount
+
+async def clear_videoskip_queue() -> int:
+    """Delete every queue row that is not currently running."""
+    async with get_connection() as conn:
+        cursor = await conn.execute(
+            "DELETE FROM videoskip_queue WHERE status != 'running'"
+        )
+        await conn.commit()
+        return cursor.rowcount
+
+async def retry_failed_videoskip_jobs() -> int:
+    """Requeue failed jobs with a fresh attempt count."""
+    async with get_connection() as conn:
+        cursor = await conn.execute(
+            "UPDATE videoskip_queue SET status='queued', attempts=0, "
+            "last_error='', updated_at=CURRENT_TIMESTAMP WHERE status='failed'"
+        )
+        await conn.commit()
+        return cursor.rowcount
+
+async def reset_stale_videoskip_jobs() -> int:
+    """Requeue jobs left running by a previous process."""
+    async with get_connection() as conn:
+        cursor = await conn.execute(
+            "UPDATE videoskip_queue SET status='queued', updated_at=CURRENT_TIMESTAMP "
+            "WHERE status='running'"
+        )
+        await conn.commit()
+        return cursor.rowcount
+
+
+async def get_guids_missing_segments(
+    limit: int = 25, library_id: str | None = None
+) -> list[str]:
+    """Return guids of non-ignored titles with no segments, oldest first for fairness."""
+    sql = """
+        SELECT j.plex_guid
+        FROM scan_jobs j
+        WHERE COALESCE(j.ignored, 0) = 0
+          AND NOT EXISTS (
+              SELECT 1 FROM segments s WHERE s.plex_guid = j.plex_guid
+          )
+    """
+    params: list = []
+    if library_id:
+        sql += " AND j.library_id = ?"
+        params.append(library_id)
+    sql += " ORDER BY j.created_at ASC, j.id ASC LIMIT ?"
+    params.append(max(1, int(limit)))
+
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(sql, params)
+        return [row["plex_guid"] for row in rows]
+
+
+async def delete_segments_by_source_prefix(plex_guid: str, prefix: str) -> int:
+    """Remove one source's contribution without losing merged coverage.
+
+    Pure rows for the source are deleted. A row merged with other sources keeps
+    its interval but drops the prefix from `sources` and picks a remaining
+    primary source; deleting the whole row would silently remove another
+    provider's (or the scanner's) coverage.
+    """
+    removed = 0
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT * FROM segments WHERE plex_guid=? AND "
+            "(source LIKE ? OR sources LIKE ?)",
+            (plex_guid, f"{prefix}%", f"%{prefix}%"),
+        )
+        for row in rows:
+            item = dict(row)
+            all_sources = [
+                s.strip()
+                for s in (item.get("sources") or item.get("source") or "").split(",")
+                if s.strip()
+            ]
+            remaining = [s for s in all_sources if not s.startswith(prefix)]
+            if not remaining:
+                await conn.execute("DELETE FROM segments WHERE id=?", (item["id"],))
+                removed += 1
+                continue
+
+            primary = item.get("source") or ""
+            if primary.startswith(prefix) or primary not in remaining:
+                primary = max(
+                    remaining, key=lambda source: (_source_priority(source), source)
+                )
+            await conn.execute(
+                "UPDATE segments SET source=?, sources=? WHERE id=?",
+                (primary, ",".join(dict.fromkeys(remaining)), item["id"]),
+            )
+        await conn.commit()
+    return removed

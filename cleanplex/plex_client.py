@@ -102,6 +102,8 @@ class MediaItem:
     # file_path holds parts[0]; part_files holds the full list.
     # Empty for single-file titles.
     part_files: list = field(default_factory=list)
+    imdb_id: str = ""
+    tmdb_id: str = ""
     # Plex part ids of every media version; a direct file request names one of these (#184).
     part_ids: list = field(default_factory=list)
     versions: list[MediaVersion] = field(default_factory=list)
@@ -599,6 +601,20 @@ class PlexClient:
                         out[key] = []
         return out
 
+    @staticmethod
+    def _external_ids(guids: list[str]) -> tuple[str, str]:
+        """Return (imdb_id, tmdb_id) from Plex's scheme://id GUID strings."""
+        imdb_id = tmdb_id = ""
+        for raw in guids:
+            value = (raw or "").strip()
+            if "imdb://" in value:
+                imdb_id = value.split("imdb://", 1)[1].split("?", 1)[0].strip("/")
+            elif "themoviedb://" in value:
+                tmdb_id = value.split("themoviedb://", 1)[1].split("?", 1)[0].strip("/")
+            elif value.startswith("tmdb://"):
+                tmdb_id = value[len("tmdb://"):].split("?", 1)[0]
+        return imdb_id, tmdb_id
+
     def _media_item_from_plex(self, item: Any, library_id: str, library_title: str) -> MediaItem | None:
         try:
             item_duration = int(getattr(item, "duration", 0) or 0)
@@ -629,10 +645,14 @@ class PlexClient:
             part_ids = [pid for v in versions for pid in v.part_ids]
 
             guid = ""
+            guids: list[str] = []
             if hasattr(item, "guids") and item.guids:
-                guid = item.guids[0].id
+                guids = [g.id for g in item.guids]
+                guid = guids[0]
             elif hasattr(item, "guid"):
                 guid = item.guid or ""
+                guids = [guid]
+            imdb_id, tmdb_id = self._external_ids(guids)
 
             title = item.title
             # For episodes, include full show/season/episode context
@@ -658,6 +678,8 @@ class PlexClient:
                 show_guid=show_guid,
                 show_rating_key=show_rating_key,
                 part_files=part_files,
+                imdb_id=imdb_id,
+                tmdb_id=tmdb_id,
                 part_ids=part_ids,
                 duration_ms=first.duration_ms if first and first.duration_ms else item_duration,
                 versions=versions,

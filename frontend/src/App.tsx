@@ -5,6 +5,7 @@ import { I18nProvider } from './i18n'
 import Layout from './components/Layout'
 import Dashboard from './pages/Dashboard'
 import Browse from './pages/Browse'
+import VideoSkip from './pages/VideoSkip'
 import Analytics from './pages/Analytics'
 import UsersPage from './pages/Users'
 import SettingsPage from './pages/Settings'
@@ -32,6 +33,7 @@ export default function App() {
         <Routes>
           <Route path="/" element={<Dashboard />} />
           <Route path="/browse" element={<Browse />} />
+          <Route path="/videoskip" element={<VideoSkip />} />
           {/* The three pages Browse replaced (#207): old links and bookmarks land on the matching view. */}
           <Route path="/library" element={<Navigate to="/browse" replace />} />
           <Route path="/segments" element={<Navigate to="/browse?view=segments" replace />} />

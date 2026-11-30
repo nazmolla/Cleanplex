@@ -30,6 +30,8 @@ from .hayaa_verify import hayaa_verify_loop
 from .web.app import create_app
 from . import stream_proxy
 from .bg_jobs import recover_stale_jobs
+from . import videoskip
+from .videoskip_queue import run_queue as videoskip_queue_loop
 
 DATA_DIR = Path(os.environ.get("CLEANPLEX_DATA", Path.home() / ".cleanplex"))
 logger = get_logger(__name__)
@@ -185,6 +187,7 @@ async def _amain() -> None:
             ("frontdoor-cert", frontdoor_cert_loop(DATA_DIR)),
             ("hayaa-sync", sync_service.sync_loop()),
             ("hayaa-verify", hayaa_verify_loop(get_config)),
+            ("videoskip-queue", videoskip_queue_loop()),
         )
     ]
     # Stop when the server stops, or when any loop dies (which used to leave a half-working app).
@@ -205,6 +208,7 @@ async def _amain() -> None:
         if task.done() and not task.cancelled() and task.exception():
             logger.error("Task %s failed: %r", task.get_name(), task.exception())
     await hayaa.close()
+    await videoskip.close_client()
 
 
 def main() -> None:

@@ -284,10 +284,17 @@ Two ways in:
 - **Sidecar** — drop `movie.skp` (or `.edl` / `.mcf`) next to `movie.mkv`. It is imported when the
   title is first discovered and the scan is skipped entirely.
 - **Browse** — open a title's *Segments* view and use the import box to upload a file or paste a list.
+- **VideoSkip page** — search the free [VideoSkip Exchange](https://videoskip.org/exchange/) and apply a human-graded file with one click; optionally let a bounded background queue fetch missing titles. Matching uses IMDb/TMDB IDs when Plex supplies them, otherwise title + year or show + season/episode.
+- **Jump scares** — fetch human-timed fear markers for films from [WhenJumpScare](https://www.whenjumpscare.com/). On demand only: nothing is cached or mirrored.
 
 Imported timings are authored against a specific cut of a film. Cleanplex checks them against the
 title's runtime and warns when they do not line up, since an extended edition will throw every
-timestamp out.
+timestamp out. Automatic lookups also reject files whose cues land far outside the runtime.
+
+External sources are **additive**: overlapping same-category ranges are merged and both sources
+are retained, while different categories stay separate so per-user strictness still decides what
+fires. A rescan only replaces detector output — imported, subtitle, manual and external segments
+survive it.
 
 Cleanplex imports skip files but never exports segments, so its detections and synced segments cannot be redistributed as cutting lists.
 
@@ -363,6 +370,7 @@ Tabs (linkable with `?tab=`), and sections that can be minimised (remembered per
 #### Users (under Settings)
 - **Toggle filtering per Plex account** — Turn skipping on/off for specific user accounts
 - **Category preferences** — Expand a user to set a 0–4 strictness level per content category, with an optional skip/mute override
+- **Starter profiles** — Kids, Teens and Adults presets apply a tuned set of levels in one click, then remain fully editable
 
 #### Settings
 - **Plex Connection** — Server URL and token, with a connection test
