@@ -4,13 +4,17 @@ import { api } from '../api/client'
 import { useLiveRefresh } from '../api/events'
 import { UserCircle2, ShieldCheck, ShieldOff, ChevronDown, ChevronRight } from 'lucide-react'
 import CategoryMatrix from '../components/CategoryMatrix'
+import { toast } from '../components/Toast'
 import { useT } from '../i18n'
 
 interface User {
   username: string
   thumb: string
   enabled: boolean
+  profile: string
 }
+
+const PROFILES = ['adults', 'teens', 'kids', 'custom'] as const
 
 /** Per-account filtering, shown as the Users section of Settings (#118). */
 export function UsersPanel() {
@@ -37,6 +41,18 @@ export function UsersPanel() {
     try {
       await api.put(`/api/users/${encodeURIComponent(username)}`, { enabled })
       setUsers(us => us.map(u => u.username === username ? { ...u, enabled } : u))
+    } finally {
+      setSaving(s => ({ ...s, [username]: false }))
+    }
+  }
+
+  const setProfile = async (username: string, profile: string) => {
+    setSaving(s => ({ ...s, [username]: true }))
+    try {
+      await api.put(`/api/users/${encodeURIComponent(username)}/profile`, { profile })
+      setUsers(us => us.map(u => u.username === username ? { ...u, profile } : u))
+    } catch {
+      toast.error('Could not save the filtering profile.')
     } finally {
       setSaving(s => ({ ...s, [username]: false }))
     }
@@ -95,6 +111,21 @@ export function UsersPanel() {
                   }
                 </p>
               </div>
+
+              <select
+                aria-label={`${user.username} filtering profile`}
+                value={user.profile || 'adults'}
+                disabled={saving[user.username]}
+                onClick={e => e.stopPropagation()}
+                onChange={e => { e.stopPropagation(); setProfile(user.username, e.target.value) }}
+                className="rounded-lg border border-hayaa-border bg-hayaa-darker px-2 py-1 text-xs text-gray-200 disabled:opacity-50"
+              >
+                {PROFILES.map(profile => (
+                  <option key={profile} value={profile}>
+                    {profile.charAt(0).toUpperCase() + profile.slice(1)}
+                  </option>
+                ))}
+              </select>
 
               {/* Toggle */}
               <button
