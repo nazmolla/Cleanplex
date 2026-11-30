@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from cleanplex import database as db
+from cleanplex.user_profiles import PROFILES
 
 pytestmark = pytest.mark.usefixtures("setup_db")
 
@@ -21,13 +22,14 @@ async def test_preset_applies_a_starter_profile(http_client):
 
 
 async def test_new_user_renders_at_the_inherited_defaults(http_client):
-    """No stored prefs means 'filter everything', so controls show full strictness."""
+    """No stored overrides means the Adults profile's levels."""
     resp = await http_client.get("/api/users/alice/categories")
     body = resp.json()
 
     assert resp.status_code == 200
     assert body["uses_defaults"] is True
-    assert all(c["level"] == 4 for c in body["categories"])
+    assert all(c["level"] == PROFILES["adults"][c["category"]]["level"]
+               for c in body["categories"])
 
 
 async def test_stored_prefs_are_returned(http_client):
@@ -38,18 +40,19 @@ async def test_stored_prefs_are_returned(http_client):
 
     assert body["uses_defaults"] is False
     assert levels["nudity"] == 3
-    # Unset categories stay at Everything once another one is saved (#77).
-    assert levels["violence"] == 4
+    # Unset categories follow Adults once another one is saved (#77).
+    assert levels["violence"] == PROFILES["adults"]["violence"]["level"]
 
 
-async def test_unset_categories_report_everything_after_a_change(http_client):
+async def test_unset_categories_report_adults_after_a_change(http_client):
     await db.upsert_user_category_pref("alice", "language", 1)
 
     body = (await http_client.get("/api/users/alice/categories")).json()
     levels = {c["category"]: c["level"] for c in body["categories"]}
 
     assert levels["language"] == 1
-    assert all(level == 4 for cat, level in levels.items() if cat != "language")
+    assert all(level == PROFILES["adults"][cat]["level"]
+               for cat, level in levels.items() if cat != "language")
 
 
 async def test_categories_report_whether_segments_exist(http_client):
@@ -104,3 +107,10 @@ async def test_reset_clears_stored_prefs(http_client):
 
     assert resp.json()["removed"] == 1
     assert (await http_client.get("/api/users/alice/categories")).json()["uses_defaults"] is True
+
+
+async def test_effective_levels_are_returned_for_unconfigured_user(http_client):
+    body = (await http_client.get("/api/users/newcomer/categories")).json()
+
+    assert body["uses_defaults"] is True
+    assert next(c for c in body["categories"] if c["category"] == "nudity")["level"] == 3

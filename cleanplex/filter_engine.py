@@ -94,6 +94,11 @@ def _is_filtered(segment: dict, prefs: dict[str, dict]) -> bool:
     return (level + rank) > MAX_LEVEL
 
 
+async def is_filtered_for_user(segment: dict, username: str) -> bool:
+    """Return True when a segment fires for this viewer's effective profile levels."""
+    return _is_filtered(segment, await db.get_effective_user_category_prefs(username))
+
+
 def _resolve_action(segment: dict, prefs: dict[str, dict]) -> str:
     """Return the action to take, letting a user's per-category override win."""
     pref = prefs.get(segment.get("category") or "other") if prefs else None
@@ -158,7 +163,7 @@ async def process(
         logger.info("No segments found for '%s' (guid=%s, rating_key=%s)", session.full_title, session.plex_guid, session.rating_key)
         return
 
-    prefs = await db.get_user_category_prefs(session.user)
+    prefs = await db.get_effective_user_category_prefs(session.user)
 
     # Widen segment bounds so the action lands ahead of the flagged content and
     # does not re-trigger on its tail.

@@ -74,14 +74,14 @@ async def get_user_categories(username: str):
     Categories with no segments are still listed so the UI can show the full set,
     but flagged so users are not tuning controls that cannot fire.
     """
-    prefs = await db.get_user_category_prefs(username)
+    prefs = await db.get_effective_user_category_prefs(username)
     populated = {c["category"] for c in await db.get_segment_categories()}
 
     return {
         "username": username,
-        # An empty prefs map means "filter everything", which is the pre-category
-        # default; the UI renders that rather than blank controls.
-        "uses_defaults": not prefs,
+        # No stored overrides means this viewer follows their profile's defaults;
+        # the UI says so instead of presenting blank controls.
+        "uses_defaults": not await db.get_user_category_prefs(username),
         "categories": [
             {
                 "category": name,

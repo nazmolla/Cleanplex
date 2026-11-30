@@ -413,7 +413,7 @@ async def record_cut_played(session: "_Session", span: Range) -> int:
         segments = await db.get_segments_for_version(session.version_id)
     else:
         segments = await db.get_active_segments_for_rating_key(session.rating_key)
-    prefs = await db.get_user_category_prefs(session.username) if session.username else {}
+    prefs = await db.get_effective_user_category_prefs(session.username) if session.username else {}
     recorded = 0
     for seg in segments:
         if seg["end_ms"] <= span[0] or seg["start_ms"] >= span[1]:
@@ -490,7 +490,7 @@ def eligible_ranges(pre_ms: int = 3000, post_ms: int = 3000) -> VersionRangesPro
             segments = await db.get_segments_for_version(version_id)
         else:
             segments = await db.get_active_segments_for_rating_key(rating_key)
-        prefs = await db.get_user_category_prefs(username) if username else {}
+        prefs = await db.get_effective_user_category_prefs(username) if username else {}
         # A playlist cannot lower the volume: mute segments are either cut or left alone (#184).
         cut_mutes = (await db.get_setting("enforcement_mute_mode", "leave")) == "cut"
         actions = {"skip", "mute"} if cut_mutes else {"skip"}

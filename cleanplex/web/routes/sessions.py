@@ -52,7 +52,7 @@ async def _filtering_state(session, enabled: bool, prefs_cache: dict[str, dict])
     if not segments and not (getattr(session, "part_id", 0) or getattr(session, "plex_media_id", "") or getattr(session, "file_path", "")) and session.rating_key:
         segments = await db.get_segments_by_rating_key(session.rating_key)
     if session.user not in prefs_cache:
-        prefs_cache[session.user] = await db.get_user_category_prefs(session.user)
+        prefs_cache[session.user] = await db.get_effective_user_category_prefs(session.user)
     prefs = prefs_cache[session.user]
     return "active" if any(_is_filtered(seg, prefs) for seg in segments) else "clear"
 

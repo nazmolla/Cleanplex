@@ -68,7 +68,7 @@ def _segs(start: int, end: int, **overrides) -> list[dict]:
 def _mock_db(mock_db, segments, prefs=None):
     mock_db.get_segments_for_guid = AsyncMock(return_value=segments)
     mock_db.get_segments_by_rating_key = AsyncMock(return_value=[])
-    mock_db.get_user_category_prefs = AsyncMock(return_value=prefs or {})
+    mock_db.get_effective_user_category_prefs = AsyncMock(return_value=prefs or {})
     mock_db.record_skip_event = AsyncMock(return_value=1)
     mock_db.is_proxied = AsyncMock(return_value=False)
     return mock_db
