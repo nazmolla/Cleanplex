@@ -28,21 +28,21 @@ describe('HayaaBanner', () => {
   it('invites an instance that is not signed in', async () => {
     mockApi.get.mockResolvedValue({ linked: false })
     at()
-    expect(await screen.findByText('New: Hayaa community sync')).toBeTruthy()
+    expect(await screen.findByText('New: community sync')).toBeTruthy()
   })
 
   it('stays hidden once signed in', async () => {
     mockApi.get.mockResolvedValue({ linked: true })
     at()
     await Promise.resolve(); await Promise.resolve()
-    expect(screen.queryByText('New: Hayaa community sync')).toBeNull()
+    expect(screen.queryByText('New: community sync')).toBeNull()
   })
 
   it('"Not now" hides it for good', async () => {
     mockApi.get.mockResolvedValue({ linked: false })
     at()
     fireEvent.click(await screen.findByText('Not now'))
-    expect(screen.queryByText('New: Hayaa community sync')).toBeNull()
+    expect(screen.queryByText('New: community sync')).toBeNull()
     expect(localStorage.getItem(HAYAA_BANNER_KEY)).toBe('1')
   })
 
@@ -56,6 +56,6 @@ describe('HayaaBanner', () => {
     mockApi.get.mockResolvedValue({ linked: false })
     at('/settings')
     await Promise.resolve(); await Promise.resolve()
-    expect(screen.queryByText('New: Hayaa community sync')).toBeNull()
+    expect(screen.queryByText('New: community sync')).toBeNull()
   })
 })

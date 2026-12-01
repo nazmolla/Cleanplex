@@ -10,7 +10,7 @@ import { api } from '../../api/client'
 const mockApi = api as unknown as { get: ReturnType<typeof vi.fn> }
 
 describe('HayaaSync', () => {
-  it('says why Hayaa held titles back', async () => {
+  it('says why community sync held titles back', async () => {
     mockApi.get.mockImplementation((path: string) => Promise.resolve(path === '/api/hayaa/sync' ? {
       running: false, phase: '', auto_sync: false, interval_h: 6, preset: 'balanced',
       preset_auto_switched: false, last_sync: 1, paused_until: null,

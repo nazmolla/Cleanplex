@@ -19,7 +19,7 @@ beforeEach(() => {
 describe('EnforcementPanel', () => {
   it('shows whether the front door is installed and the Plex settings', async () => {
     render(<EnforcementPanel />)
-    await waitFor(() => expect(screen.getByText(/Front door not installed/)).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('Front door not installed: only clients Cleanplex can control are filtered.')).toBeInTheDocument())
     expect(screen.getByText(/Relay: On/)).toBeInTheDocument()
     expect(screen.getByText(/Streams edited in the last day: 3/)).toBeInTheDocument()
   })
