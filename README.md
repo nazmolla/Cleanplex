@@ -14,7 +14,7 @@ Upstream's v0.2.5 rewrite moved filtering into an nginx front door and replaced 
 
 - **VideoSkip Exchange as a second skip source.** Search the free [VideoSkip Exchange](https://videoskip.org/exchange/) and apply a human-graded `.skp` file from the *VideoSkip* page, or let a bounded background queue fetch missing titles. Matching prefers the IMDb/TMDB IDs Plex supplies, then title + year or show + season/episode. Nothing is mirrored. See [Importing Skip Files](#importing-skip-files).
 - **WhenJumpScare for films.** Fetch human-timed fear markers on demand from the same page; they are never cached or mirrored.
-- **Kids / Teens / Adults starter profiles.** One-click strictness levels in each user's category matrix, still fully editable. See [Users](#users-under-settings).
+- **Per-user filtering profiles.** Pick Adults (the default), Teens, Kids or Custom on each user's row; choosing a preset enables filtering and applies its levels. See [Users](#users-under-settings).
 - **Additive segment merging with provenance.** Overlapping same-category ranges from several sources are merged and both sources recorded in `sources`; different categories stay separate so each user's strictness still decides what fires. Shared claims are left untouched.
 - **Rescan keeps your imports.** A rescan only replaces detector output — imported, subtitle, manual and external segments survive.
 - **External IDs from Plex.** IMDb/TMDB IDs are stored on library sync so the external lookups above can match accurately.
@@ -375,8 +375,10 @@ Tabs (linkable with `?tab=`), and sections that can be minimised (remembered per
 
 #### Users (under Settings)
 - **Toggle filtering per Plex account** — Turn skipping on/off for specific user accounts
-- **Category preferences** — Expand a user to set a 0–4 strictness level per content category, with an optional skip/mute override
-- **Starter profiles** — Kids, Teens and Adults presets apply a tuned set of levels in one click, then remain fully editable
+- **Filtering profile per user** — Choose **Adults** (the default), **Teens**, **Kids** or **Custom** on each user's row. Choosing a preset also turns filtering on for that account and sets its category levels; **Custom** keeps the current levels and only clears the assignment.
+- **Category preferences** — Expand a user to set a 0–4 strictness level per content category, with an optional skip/mute override. Editing a level by hand marks that user's profile **Custom**.
+
+A user with no saved profile follows the Adults levels: nudity and sex at 3, violence, language, discrimination and commercials at 2, and drugs, fear and dispensable scenes off. Unset categories never fall back to "filter everything".
 
 #### Settings
 - **Plex Connection** — Server URL and token, with a connection test
