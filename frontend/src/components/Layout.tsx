@@ -3,7 +3,7 @@ import { LayoutDashboard, Film, Sparkles, BarChart2, Settings } from 'lucide-rea
 import { Toaster } from './Toast'
 import { useT } from '../i18n'
 import HayaaBanner from './HayaaBanner'
-import hayaaIcon from '../assets/hayaa-icon-64.png'
+import cleanplexIcon from '../assets/cleanplex-icon-64.png'
 
 export default function Layout({ children }: { children: React.ReactNode }) {
   const { t } = useT()
@@ -22,7 +22,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
       <aside className="hidden md:flex w-56 flex-shrink-0 bg-hayaa-dark border-e border-hayaa-border flex-col">
         <div className="p-5 border-b border-hayaa-border">
           <NavLink to="/settings?section=about" className="flex items-center gap-2.5">
-            <img src={hayaaIcon} alt="" className="h-8 w-8 rounded-lg" />
+            <img src={cleanplexIcon} alt="" className="h-8 w-8 rounded-lg" />
             <div className="leading-tight">
               <div className="text-hayaa-gold font-bold text-lg tracking-wide">{t('brand_name')}</div>
               <div className="text-xs text-muted">{t('brand_formerly')}</div>

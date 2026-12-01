@@ -7,7 +7,7 @@ import BulkRescan from '../components/BulkRescan'
 import VerifierPanel, { VerifierTraining } from '../components/VerifierPanel'
 import EnforcementPanel from '../components/EnforcementPanel'
 import HayaaPanel from '../components/HayaaPanel'
-import hayaaIcon from '../assets/hayaa-icon-64.png'
+import cleanplexIcon from '../assets/cleanplex-icon-64.png'
 import { normalizeRating } from '../utils/ratings'
 import { useT } from '../i18n'
 import { prettyLabel } from '../utils/labels'
@@ -663,7 +663,7 @@ export default function SettingsPage() {
             <>
               <Card title={t('about_meaning_title')}>
                 <div className="flex items-start gap-4">
-                  <img src={hayaaIcon} alt="" className="h-16 w-16 flex-shrink-0 rounded-xl" />
+                  <img src={cleanplexIcon} alt="" className="h-16 w-16 flex-shrink-0 rounded-xl" />
                   <div className="space-y-3 text-sm text-gray-300">
                     <p>{t('about_meaning_1')}</p>
                     <p>{t('about_meaning_2')}</p>

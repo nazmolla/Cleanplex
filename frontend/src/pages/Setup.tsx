@@ -4,7 +4,7 @@ import { AlertTriangle, CheckCircle2, ExternalLink, Loader2 } from 'lucide-react
 import { api } from '../api/client'
 import HayaaPanel from '../components/HayaaPanel'
 import { useT, type TranslationKey } from '../i18n'
-import hayaaIcon from '../assets/hayaa-icon-64.png'
+import cleanplexIcon from '../assets/cleanplex-icon-64.png'
 
 /**
  * First-run setup (#245): connect to Plex on this computer, pick libraries, pick who is
@@ -163,7 +163,7 @@ export default function Setup() {
     <div className="min-h-screen bg-hayaa-darker text-gray-100 flex items-start sm:items-center justify-center p-4">
       <div className="w-full max-w-xl bg-hayaa-card border border-hayaa-border rounded-2xl p-6 sm:p-8 shadow-xl">
         <div className="flex items-center gap-3 mb-6">
-          <img src={hayaaIcon} alt="" className="h-10 w-10 rounded-xl" />
+          <img src={cleanplexIcon} alt="" className="h-10 w-10 rounded-xl" />
           <div>
             <div className="text-hayaa-gold font-bold text-lg">{t('brand_name')}</div>
             <div className="text-xs text-muted">{t('setup_step_of', { n: stepIndex + 1, total: STEPS.length })}</div>
