@@ -1,9 +1,11 @@
 """Front door: Plex certificate extraction and the generated nginx config (#184)."""
 
+import asyncio
 import datetime
 import os
 from pathlib import Path
 
+import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -13,12 +15,12 @@ from cryptography.x509.oid import NameOID
 from cleanplex import frontdoor
 
 
-def _make_p12(path: Path, machine_id: str) -> None:
+def _make_p12(path: Path, machine_id: str, serial: int = 1) -> None:
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "*.abc.plex.direct")])
     now = datetime.datetime.now(datetime.timezone.utc)
     cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
-            .serial_number(1).not_valid_before(now).not_valid_after(now + datetime.timedelta(days=1))
+            .serial_number(serial).not_valid_before(now).not_valid_after(now + datetime.timedelta(days=1))
             .sign(key, hashes.SHA256()))
     path.write_bytes(pkcs12.serialize_key_and_certificates(
         b"plex", key, cert, None,
@@ -65,3 +67,50 @@ def test_nginx_config_keeps_the_safety_rules():
     assert "listen [::]:32480;" in conf
     # The port must survive in Host: Plex builds redirect URLs from it.
     assert "proxy_set_header Host $http_host;" in conf and "Host $host;" not in conf
+
+
+def test_certificate_renewed_before_startup_is_stale(tmp_path):
+    p12, tls = tmp_path / "cert-v2.p12", tmp_path / "tls"
+    paths = frontdoor.PlexPaths(p12, "MID123")
+    _make_p12(p12, "MID123", serial=1)
+    frontdoor.extract_certificate(paths, tls)
+    _make_p12(p12, "MID123", serial=2)  # Plex renews while Cleanplex is down
+    assert frontdoor.certificate_is_stale(paths, tls)
+
+
+def test_extracted_certificate_matching_plex_is_not_stale(tmp_path):
+    p12 = tmp_path / "cert-v2.p12"
+    paths = frontdoor.PlexPaths(p12, "MID123")
+    _make_p12(p12, "MID123")
+    frontdoor.extract_certificate(paths, tmp_path / "tls")
+    assert not frontdoor.certificate_is_stale(paths, tmp_path / "tls")
+
+
+def test_missing_extracted_certificate_is_stale(tmp_path):
+    p12 = tmp_path / "cert-v2.p12"
+    _make_p12(p12, "MID123")
+    assert frontdoor.certificate_is_stale(frontdoor.PlexPaths(p12, "MID123"), tmp_path / "tls")
+
+
+async def test_cert_loop_reextracts_and_reloads_on_first_pass(tmp_path, monkeypatch):
+    p12, tls = tmp_path / "cert-v2.p12", tmp_path / "tls"
+    paths = frontdoor.PlexPaths(p12, "MID123")
+    _make_p12(p12, "MID123", serial=1)
+    frontdoor.extract_certificate(paths, tls)
+    _make_p12(p12, "MID123", serial=2)
+    (tmp_path / "frontdoor").mkdir()
+    (tmp_path / "frontdoor" / "nginx.conf").write_text("")
+    reloads = []
+
+    async def fake_reload(conf):
+        reloads.append(conf)
+
+    async def stop(_):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(frontdoor, "find_plex_paths", lambda: paths)
+    monkeypatch.setattr(frontdoor, "_reload_nginx", fake_reload)
+    monkeypatch.setattr(frontdoor.asyncio, "sleep", stop)
+    with pytest.raises(asyncio.CancelledError):
+        await frontdoor.frontdoor_cert_loop(tmp_path)
+    assert len(reloads) == 1 and not frontdoor.certificate_is_stale(paths, tls)
