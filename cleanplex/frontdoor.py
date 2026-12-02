@@ -7,7 +7,7 @@ decisions, playlists, subtitles and progress reports to the Python proxy.
 
 The certificate is Plex's cert-v2.p12, whose password is SHA-512 of "plex" + the server's
 ProcessedMachineIdentifier (verified 2026-11-05). Plex renews it every few months, so it is
-re-extracted when the file changes and nginx is reloaded.
+re-extracted whenever it differs from the certificate nginx serves, and nginx is reloaded.
 """
 
 from __future__ import annotations
@@ -261,24 +261,36 @@ async def _reload_nginx(conf: Path) -> None:
         logger.warning("nginx reload failed: %s", err.decode(errors="ignore").strip())
 
 
+def certificate_is_stale(paths: PlexPaths, tls_dir: Path) -> bool:
+    """True when the certificate in Plex's p12 is not the one extracted for nginx (or none was extracted)."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import pkcs12
+
+    _, cert, _ = pkcs12.load_key_and_certificates(paths.p12.read_bytes(), p12_password(paths.machine_id))
+    try:
+        served = x509.load_pem_x509_certificate((tls_dir / "plex-cert.pem").read_bytes())  # first PEM = leaf
+    except (OSError, ValueError):
+        return True
+    return cert is None or cert != served
+
+
 async def frontdoor_cert_loop(data_dir: Path) -> None:
     """Keep the front door's certificate in step with Plex's and reload nginx when it changes.
 
     Runs only when the front door is installed (its nginx config exists in the data dir).
+    Compares certificates, not mtimes, so a renewal that happened while Cleanplex was not
+    running is caught on the first check (#249).
     """
     conf = data_dir / "frontdoor" / "nginx.conf"
-    last_mtime = None
+    tls_dir = data_dir / "tls"
     while True:
         try:
             if conf.exists():
                 paths = find_plex_paths()
-                if paths and paths.p12.exists():
-                    mtime = paths.p12.stat().st_mtime
-                    if last_mtime is not None and mtime != last_mtime:
-                        await asyncio.to_thread(extract_certificate, paths, data_dir / "tls")
-                        await _reload_nginx(conf)
-                        logger.info("Plex renewed its certificate; front door updated")
-                    last_mtime = mtime
+                if paths and paths.p12.exists() and await asyncio.to_thread(certificate_is_stale, paths, tls_dir):
+                    await asyncio.to_thread(extract_certificate, paths, tls_dir)
+                    await _reload_nginx(conf)
+                    logger.info("Plex renewed its certificate; front door updated")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
