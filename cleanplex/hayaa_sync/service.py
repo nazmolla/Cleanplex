@@ -166,6 +166,7 @@ class HayaaSyncService:
                 payload = result.to_dict()
                 await db.set_setting("hayaa_last_sync", str(result.finished_at))
                 await db.set_setting("hayaa_last_result", json.dumps(payload))
+                await hayaa.invalidate_progress_cache()
                 events.publish("hayaa_sync", phase="done")
             logger.info("Hayaa sync: %s", {k: v for k, v in payload.items() if v})
             return payload

@@ -3838,6 +3838,7 @@ async def mark_all_hayaa_pending() -> None:
 HAYAA_SERVER_SETTINGS = (
     "hayaa_feed_cursor", "hayaa_partial", "hayaa_deferred", "hayaa_quota",
     "hayaa_paused_until", "hayaa_last_result", "hayaa_last_sync",
+    "hayaa_overlap", "hayaa_progress",
 )
 
 
@@ -4437,6 +4438,19 @@ async def get_hayaa_sync_titles() -> list[dict]:
             "AND COALESCE(json_array_length(NULLIF(v.part_files, '')), 0) <= 1"
         )
     return [dict(r) for r in rows]
+
+
+async def get_live_content_keys() -> list[str]:
+    """Return distinct already-computed Hayaa content keys for live single-file non-ignored versions."""
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT DISTINCT v.content_key "
+            "FROM title_versions v JOIN scan_jobs j ON j.plex_guid = v.plex_guid "
+            "WHERE COALESCE(v.content_key, '') != '' "
+            "AND COALESCE(v.file_path, '') != '' AND COALESCE(j.ignored, 0) = 0 "
+            "AND COALESCE(json_array_length(NULLIF(v.part_files, '')), 0) <= 1"
+        )
+    return [r[0] for r in rows]
 
 
 async def get_hayaa_removed_titles() -> list[dict]:

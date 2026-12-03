@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { ExternalLink, Loader2 } from 'lucide-react'
 import { api } from '../api/client'
 import { toast } from './Toast'
+import HayaaOverlap, { type OverlapResult } from './HayaaOverlap'
 import HayaaSync from './HayaaSync'
 import { useT } from '../i18n'
 
@@ -21,6 +22,7 @@ interface HayaaStatus {
   device_label: string
   key_id: string
   link: LinkState | null
+  overlap?: OverlapResult | null
 }
 
 const POLL_MS = 3000
@@ -108,12 +110,15 @@ export default function HayaaPanel() {
             </p>
           </div>
         ) : (
-          <>
+          <div className="space-y-4">
             {st.link?.status === 'error' && <p className="text-sm text-red-400" role="alert">{st.link.error}</p>}
             <button className="btn-primary" onClick={signIn} disabled={busy}>
               {t('hayaa_sign_in')}
             </button>
-          </>
+            <div className="border-t border-hayaa-border pt-3">
+              <HayaaOverlap initial={st.overlap} />
+            </div>
+          </div>
         )}
       </div>
     </div>

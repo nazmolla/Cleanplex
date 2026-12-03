@@ -56,6 +56,31 @@ async def post_unlink():
     return await hayaa.status()
 
 
+@router.post("/overlap")
+async def post_overlap():
+    """Check how many already-hashed live titles Hayaa already has segments for (before sign-in)."""
+    try:
+        return await hayaa.check_overlap()
+    except hayaa.HayaaRateLimited as exc:
+        detail: dict = {"error": str(exc), "retry_after": exc.retry_after}
+        if exc.checked:
+            detail["checked"] = exc.checked
+            detail["known"] = exc.known
+            detail["partial"] = True
+        raise HTTPException(429, detail) from None
+    except hayaa.HayaaError as exc:
+        raise _http_error(exc) from None
+
+
+@router.get("/progress")
+async def get_progress():
+    """Account eligibility progress on Hayaa; returns {progress: null} on error or when unlinked."""
+    try:
+        return {"progress": await hayaa.get_progress()}
+    except hayaa.HayaaError:
+        return {"progress": None}
+
+
 class SyncSettings(BaseModel):
     auto_sync: bool | None = None
     interval_h: int | None = Field(default=None, ge=1, le=168)

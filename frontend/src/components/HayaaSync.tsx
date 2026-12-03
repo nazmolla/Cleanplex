@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Loader2, RefreshCw } from 'lucide-react'
 import { api } from '../api/client'
 import { toast } from './Toast'
+import HayaaProgress, { type HayaaProgressData } from './HayaaProgress'
 import { useT, type TranslateFn, type TranslationKey } from '../i18n'
 
 interface SyncResult {
@@ -103,6 +104,13 @@ export default function HayaaSync() {
   const [st, setSt] = useState<SyncStatus | null>(null)
   const [held, setHeld] = useState<HeldClaim[]>([])
   const [fps, setFps] = useState<CommunityFp[]>([])
+  const [progress, setProgress] = useState<HayaaProgressData | null>(null)
+
+  const loadProgress = useCallback((signal?: AbortSignal) => {
+    api.get<{ progress?: HayaaProgressData | null }>('/api/hayaa/progress', { signal })
+      .then(p => setProgress(p?.progress ?? null))
+      .catch(() => setProgress(null))
+  }, [])
 
   const load = useCallback(async (signal?: AbortSignal) => {
     const [s, r] = await Promise.all([
@@ -115,7 +123,12 @@ export default function HayaaSync() {
     return s
   }, [])
 
-  useEffect(() => { load().catch(() => toast.error(t('hayaa_sync_load_error'))) }, [load, t])
+  useEffect(() => {
+    const ctl = new AbortController()
+    load(ctl.signal).catch(() => toast.error(t('hayaa_sync_load_error')))
+    loadProgress(ctl.signal)
+    return () => ctl.abort()
+  }, [load, loadProgress, t])
 
   // While a sync runs, poll until it stops; MAX_POLLS bounds it if the server never reports done.
   useEffect(() => {
@@ -131,11 +144,12 @@ export default function HayaaSync() {
           const r = s.last_result
           if (r?.error) toast.error(t('hayaa_sync_toast_error', { error: r.error }))
           else toast.success(t('hayaa_sync_toast_done', { pushed: r?.pushed ?? 0, changed: r?.changed ?? 0 }))
+          loadProgress()
         }
       }).catch(() => {})
     }, POLL_MS)
     return () => { clearInterval(id); ctrl?.abort() }
-  }, [st?.running, load, t])
+  }, [st?.running, load, loadProgress, t])
 
   const save = async (body: Partial<{ auto_sync: boolean; interval_h: number; preset: string }>) => {
     try {
@@ -211,6 +225,8 @@ export default function HayaaSync() {
           {deferredText(r.deferred, t)}.
         </p>
       )}
+
+      <HayaaProgress progress={progress} />
 
       <div className="grid gap-4 lg:grid-cols-2">
         <label className="block text-sm">

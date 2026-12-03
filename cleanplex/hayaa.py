@@ -42,6 +42,8 @@ HTTP_TIMEOUT_S = 30.0
 ACCESS_TOKEN_MARGIN_S = 60
 # Hayaa answers slow_down when polled faster than every 5 s; RFC 8628 says add 5 s each time.
 SLOW_DOWN_STEP_S = 5
+OVERLAP_BATCH = 3500
+PROGRESS_CACHE_S = 3600
 
 CHUNK = 64 * 1024
 N_CHUNKS = 16
@@ -65,6 +67,15 @@ class HayaaBusy(HayaaError):
         super().__init__("Daily upload limit reached" if quota else "Hayaa is busy; try again later")
         self.retry_after = retry_after
         self.quota = quota  # a daily quota (resets at midnight UTC), not an overloaded service
+
+
+class HayaaRateLimited(HayaaBusy):
+    """HTTP 429 from a rate-limited Hayaa endpoint (e.g. public overlap)."""
+
+    def __init__(self, retry_after: int | None, checked: int = 0, known: int = 0) -> None:
+        super().__init__(retry_after, quota=False)
+        self.checked = checked
+        self.known = known
 
 
 # ── Protocol (mirrors hayaa.protocol) ──────────────────────────────────────────
@@ -438,7 +449,11 @@ async def _poll_link(device_code: str, interval: int, expires_at: float) -> None
             if err == "slow_down":
                 interval += SLOW_DOWN_STEP_S
                 continue
-            messages = {"access_denied": "Sign-in was declined", "expired_token": "The code expired; try again"}
+            if err == "access_denied":
+                desc = str(t.get("error_description") or "").strip() if isinstance(t, dict) else ""
+                _finish_link("error", f"Sign-in stopped: {desc}" if desc else "Sign-in was declined")
+                return
+            messages = {"expired_token": "The code expired; try again"}
             _finish_link("error", messages.get(str(err), f"Sign-in failed: {err or status}"))
             return
         _finish_link("error", "The code expired; try again")
@@ -464,6 +479,7 @@ async def unlink() -> None:
             logger.warning("Hayaa revoke failed: %s", exc)
         _token_path().unlink(missing_ok=True)
     _access = None
+    await db.set_setting("hayaa_progress", "")
 
 
 # Network errors and 5xx (other than 503, a pause) are retried with these waits, re-signed
@@ -505,8 +521,8 @@ def _checked(status: int, data: Any) -> dict[str, Any]:
     return data
 
 
-async def signed_get(path: str, params: dict[str, str]) -> tuple[int, dict[str, Any]]:
-    """Signed GET (pull results, the change feed); returns (status, JSON)."""
+async def signed_get(path: str, params: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+    """Signed GET (pull results, the change feed, progress); returns (status, JSON)."""
     status, data = await _signed("GET", path, b"", params)
     return status, _checked(status, data)
 
@@ -521,6 +537,108 @@ async def signed_post(path: str, body: dict[str, Any]) -> dict[str, Any]:
     return _checked(status, data)
 
 
+def _parse_overlap(raw: str | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(d, dict) or "checked" not in d or "known" not in d:
+        return None
+    return {
+        "checked": int(d["checked"]),
+        "known": int(d["known"]),
+        "checked_at": float(d["checked_at"]) if d.get("checked_at") is not None else None,
+    }
+
+
+async def check_overlap() -> dict[str, Any]:
+    """Ask Hayaa how many already-hashed live titles it has segments for (no auth, no disk hashing)."""
+    keys = await db.get_live_content_keys()
+    if not keys:
+        return {"checked": 0, "known": 0, "checked_at": None}
+    api, _ = await get_urls()
+    total_checked = 0
+    total_known = 0
+    for i in range(0, len(keys), OVERLAP_BATCH):
+        batch = keys[i:i + OVERLAP_BATCH]
+        try:
+            resp = await _client().post(api + "/api/v1/public/overlap", json={"content_keys": batch})
+        except httpx.HTTPError as exc:
+            raise HayaaError(f"Could not reach Hayaa: {type(exc).__name__}") from exc
+        if resp.status_code == 429:
+            ra = resp.headers.get("retry-after", "")
+            raise HayaaRateLimited(int(ra) if ra.isdigit() else None, checked=total_checked, known=total_known)
+        data = _json(resp)
+        if resp.status_code != 200 or not isinstance(data, dict):
+            err = data.get("error") if isinstance(data, dict) else None
+            raise HayaaError(f"Hayaa refused the request: {err or resp.status_code}")
+        try:
+            total_checked += int(data.get("checked", 0))
+            total_known += int(data.get("known", 0))
+        except (TypeError, ValueError) as exc:
+            raise HayaaError("Hayaa sent an unreadable overlap response") from exc
+    result = {"checked": total_checked, "known": total_known, "checked_at": time.time()}
+    await db.set_setting("hayaa_overlap", json.dumps(result))
+    return result
+
+
+def _parse_progress(raw: str | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(d, dict) or "eligible" not in d or "fetched_at" not in d:
+        return None
+    return d
+
+
+def _public_progress(d: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(d, dict) or "eligible" not in d:
+        raise HayaaError("Hayaa sent an unreadable progress response")
+    try:
+        return {
+            "eligible": bool(d["eligible"]),
+            "account_days": int(d.get("account_days", 0)),
+            "min_days": int(d.get("min_days", 14)),
+            "days_left": int(d.get("days_left", 0)),
+            "titles_shared": int(d.get("titles_shared", 0)),
+            "min_titles": int(d.get("min_titles", 25)),
+            "titles_left": int(d.get("titles_left", 0)),
+        }
+    except (TypeError, ValueError) as exc:
+        raise HayaaError("Hayaa sent an unreadable progress response") from exc
+
+
+async def invalidate_progress_cache() -> None:
+    """Force the next progress read to fetch fresh numbers from Hayaa."""
+    await db.set_setting("hayaa_progress", "")
+
+
+async def get_progress(*, force: bool = False) -> dict[str, Any]:
+    """Fetch eligibility progress from Hayaa, cached for up to an hour (invalidated after sync)."""
+    if not is_linked():
+        raise NotLinked("Not signed in to Hayaa")
+    now = time.time()
+    settings = await db.get_all_settings()
+    last_sync = float(settings.get("hayaa_last_sync") or 0)
+    cached = _parse_progress(settings.get("hayaa_progress"))
+    if (
+        not force
+        and cached is not None
+        and (now - float(cached["fetched_at"])) < PROGRESS_CACHE_S
+        and float(cached["fetched_at"]) >= last_sync
+    ):
+        return _public_progress(cached)
+    _, data = await signed_get("/api/v1/progress")
+    record = {**_public_progress(data), "fetched_at": time.time()}
+    await db.set_setting("hayaa_progress", json.dumps(record))
+    return _public_progress(record)
+
+
 async def status() -> dict[str, Any]:
     """Linked state for the UI: never contains the private key, tokens or the device code."""
     settings = await db.get_all_settings()
@@ -529,6 +647,7 @@ async def status() -> dict[str, Any]:
     link = _public_link()
     if link and _link is not None and link["status"] == "pending":
         link["expires_in_s"] = max(0, int(_link["expires_at"] - time.monotonic()))
+    counts = await db.count_scan_jobs_by_status()
     return {
         "api_url": urls_from(settings)[0],
         "auth_url": urls_from(settings)[1],
@@ -537,4 +656,6 @@ async def status() -> dict[str, Any]:
         "device_label": device_label(),
         "key_id": key_id(key) if key else "",
         "link": link,
+        "overlap": _parse_overlap(settings.get("hayaa_overlap")),
+        "scanned_titles": counts.get("done", 0),
     }
