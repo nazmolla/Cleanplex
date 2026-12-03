@@ -158,8 +158,9 @@ def test_plain_http_is_allowed_to_this_machine_for_the_dev_server():
 class FakeHayaa:
     """Just enough of Hayaa's auth and key endpoints to drive the device flow."""
 
-    def __init__(self, approve_after=1, token_error=None):
-        self.polls, self.approve_after, self.token_error = 0, approve_after, token_error
+    def __init__(self, approve_after=1, token_error=None, token_error_description=None):
+        self.polls, self.approve_after = 0, approve_after
+        self.token_error, self.token_error_description = token_error, token_error_description
         self.keys, self.revoked, self.refreshes = [], [], 0
 
     def handler(self, req: httpx.Request) -> httpx.Response:
@@ -175,7 +176,10 @@ class FakeHayaa:
             assert form["device_code"] == "dev-secret"
             self.polls += 1
             if self.token_error:
-                return httpx.Response(400, json={"error": self.token_error})
+                body = {"error": self.token_error}
+                if self.token_error_description is not None:
+                    body["error_description"] = self.token_error_description
+                return httpx.Response(400, json=body)
             if self.polls <= self.approve_after:
                 return httpx.Response(400, json={"error": "authorization_pending"})
             return httpx.Response(200, json={"access_token": "acc1", "refresh_token": "ref1", "expires_in": 900})
@@ -222,6 +226,25 @@ async def test_declined_or_expired_link_reports_an_error_and_stays_unlinked(erro
     await hayaa._link_task
     st = await hayaa.status()
     assert not st["linked"] and st["link"]["status"] == "error" and message in st["link"]["error"]
+
+
+async def test_access_denied_shows_server_error_description():
+    reason = "your Plex account is too new for Hayaa; see the Hayaa page for the date"
+    await _use(FakeHayaa(token_error="access_denied", token_error_description=reason))
+    await hayaa.start_link()
+    await hayaa._link_task
+    st = await hayaa.status()
+    assert not st["linked"]
+    assert st["link"]["status"] == "error"
+    assert st["link"]["error"] == f"Sign-in stopped: {reason}"
+
+
+async def test_access_denied_blank_description_falls_back_to_declined():
+    await _use(FakeHayaa(token_error="access_denied", token_error_description="   "))
+    await hayaa.start_link()
+    await hayaa._link_task
+    st = await hayaa.status()
+    assert st["link"]["error"] == "Sign-in was declined"
 
 
 async def test_access_token_refresh_rotates_the_refresh_token():
