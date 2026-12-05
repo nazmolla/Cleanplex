@@ -149,3 +149,58 @@ async def test_a_finished_scan_caches_the_hayaa_content_key(tmp_path):
     job = await db.get_scan_job_by_guid("g")
     assert job["status"] == "done"
     assert job["content_key"] == hayaa.content_key_for_file(Path(path))
+
+
+# ── scan window and manual pause apply to bulk-forced scans (#252) ────────────
+
+async def test_a_bulk_forced_scan_waits_outside_the_scan_window(tmp_path):
+    await _job(tmp_path)
+    await db.set_force_scan("g", db.FORCE_QUEUED)
+    extract = AsyncMock()
+    with patch.object(scanner, "extract_frames_batch", extract), \
+         patch.object(Config, "is_scan_window", return_value=False):
+        await scanner.scan_video("g", Config(scan_step_ms=2000, siglip_enabled=False))
+    extract.assert_not_called()
+    job = await db.get_scan_job_by_guid("g")
+    assert job["status"] == "pending" and job["force_scan"] == db.FORCE_QUEUED
+
+
+async def test_a_bulk_forced_scan_stops_when_the_window_ends(tmp_path):
+    await _job(tmp_path)
+    await db.set_force_scan("g", db.FORCE_QUEUED)
+    window = {"open": True}
+
+    async def batch(path, step_ms, duration_ms, size, hardware=False):
+        for t in range(0, duration_ms + 1, step_ms):
+            yield t, b"frame"
+            window["open"] = False
+
+    with patch.object(scanner, "extract_frames_batch", batch), \
+         patch.object(scanner, "get_duration_ms", AsyncMock(return_value=60_000)), \
+         patch.object(scanner, "_classify_frame", lambda *a, **k: (False, 0.0, [])), \
+         patch.object(Config, "is_scan_window", lambda self: window["open"]):
+        await scanner.scan_video("g", Config(scan_step_ms=2000, siglip_enabled=False))
+    assert (await db.get_scan_job_by_guid("g"))["status"] == "pending"
+    scanner.resume_scanner()
+
+
+async def test_a_manual_pause_stops_a_single_title_forced_scan(tmp_path):
+    import math
+    await _job(tmp_path)
+    await db.set_force_scan("g", db.FORCE_NOW)
+
+    async def batch(path, step_ms, duration_ms, size, hardware=False):
+        for t in range(0, duration_ms + 1, step_ms):
+            yield t, b"frame"
+            await scanner.set_hold(math.inf)
+
+    try:
+        with patch.object(scanner, "extract_frames_batch", batch), \
+             patch.object(scanner, "get_duration_ms", AsyncMock(return_value=60_000)), \
+             patch.object(scanner, "_classify_frame", lambda *a, **k: (False, 0.0, [])), \
+             patch.object(Config, "is_scan_window", return_value=False):
+            await scanner.scan_video("g", Config(scan_step_ms=2000, siglip_enabled=False))
+    finally:
+        await scanner.set_hold(None)
+    job = await db.get_scan_job_by_guid("g")
+    assert job["status"] == "pending" and job["force_scan"] == db.FORCE_NOW

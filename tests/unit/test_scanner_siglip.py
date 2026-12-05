@@ -22,7 +22,7 @@ async def _job(tmp_path):
     media.write_bytes(b"x")
     await db.upsert_scan_job(plex_guid="g", title="T", file_path=str(media), rating_key="",
                              library_id="lib", library_title="Lib")
-    await db.set_force_scan("g", True)
+    await db.set_force_scan("g", db.FORCE_NOW)
 
 
 async def _scan(nudenet_hits: set[int], siglip_hits: set[int], frames=20, enabled=True,
@@ -173,7 +173,7 @@ async def test_a_finished_scan_refreshes_the_plex_summary_once(tmp_path):
     media.write_bytes(b"x")
     await db.upsert_scan_job(plex_guid="g", title="T", file_path=str(media), rating_key="7",
                              library_id="lib", library_title="Lib")
-    await db.set_force_scan("g", True)
+    await db.set_force_scan("g", db.FORCE_NOW)
     with patch.object(scanner.plex_summary, "refresh_now", AsyncMock()) as refresh:
         await _scan(nudenet_hits={6}, siglip_hits=set())
     refresh.assert_awaited_once_with("g")

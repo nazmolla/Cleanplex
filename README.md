@@ -179,7 +179,7 @@ All configuration is done via the **web UI** at `http://your-server:7979/setting
 | Seek before / Seek after | 3000 ms each | Fallback skipping only: how far a segment is widened before its start and after its end (`pre_buffer_ms`, `post_buffer_ms`), so the flagged content is never briefly shown and the filter does not re-trigger on the tail. Streams the front door edits are cut at the exact segment edges |
 | Profanity Wordlist | built-in | JSON array of words the subtitle scanner mutes. Empty uses the bundled list |
 | Skip Event Retention | 90 days | How long skip history is kept before being pruned at startup |
-| Scan Window | 23:00–06:00 | Time window when background scanning runs; *Scan now* ignores it |
+| Scan Window | 23:00–06:00 | Time window when background scanning runs; *Scan now* on a single title ignores it, *Scan now* on several titles, a show or a library waits for it |
 | Library Exclusions | none | Libraries that are not scanned or synced |
 | Hover Previews | on | Render a short silent loop of each active segment, played when you hover its thumbnail (~20–40 KB each, stored in `~/.cleanplex/hover`) |
 | Hover previews when idle | on | Also render hover previews as soon as the scan queue is empty and nothing is scanning, not only inside the window below; stops when a scan starts |
@@ -491,15 +491,17 @@ The Dashboard shows a **Controllable** badge per stream so you can see which cli
 The queue is stored in the database, so the Dashboard, the Browse page and the scan workers all see the same list, and it survives restarts. Each worker claims the next title from the database in one step, so a title is never scanned twice and a title being scanned is never picked up again.
 
 - **Order** — Movies newest first, then TV shows grouped so a show's episodes run together
-- **Force priority** — Titles you "Scan Now" always run before everything else, and may run outside the scan window
+- **Force priority** — Titles you "Scan Now" always run before everything else. A single title may run outside the scan window; a batch (several titles, a show, a library) waits for the window and stops when it ends
 - **Self-healing** — Any pending title the scanner is allowed to scan (not ignored, library not excluded, rating in your filter) is queued automatically, whichever way it reached the database
 
 `GET /api/scan/queue` returns the unfinished jobs (finished ones are left out unless you pass `status=`), with `limit`/`offset` paging and per-status `counts`.
 
-When you click **"Scan Now"**:
+When you click **"Scan Now"** on one title:
 1. The title gets the force-scan flag and moves to the front of the queue
 2. A scanner worker claims it immediately (force titles are claimed first)
 3. It scans regardless of the configured scan window time restrictions
+
+**Pausing.** `POST /api/scan/pause` stops all scanning, forced scans included, until `POST /api/scan/resume`; send `{"until": "01:00"}` to pause until the next 01:00 instead. The pause survives a restart, and `GET /api/scan/queue` reports `manual_pause` and `paused_until`.
 
 ## Ignored Titles
 

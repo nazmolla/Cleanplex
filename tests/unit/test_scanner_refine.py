@@ -31,7 +31,7 @@ async def _job(tmp_path, parts=1):
     await db.upsert_scan_job(plex_guid="g", title="T", file_path=files[0], rating_key="",
                              library_id="lib", library_title="Lib",
                              **({"part_files": json.dumps(files)} if parts > 1 else {}))
-    await db.set_force_scan("g", True)
+    await db.set_force_scan("g", db.FORCE_NOW)
 
 
 class Film:

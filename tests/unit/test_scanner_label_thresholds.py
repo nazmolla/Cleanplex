@@ -146,7 +146,7 @@ async def _job(tmp_path, rating_key="42"):
     media.write_bytes(b"x")
     await db.upsert_scan_job(plex_guid="g", title="T", file_path=str(media), rating_key=rating_key,
                              library_id="lib", library_title="Lib")
-    await db.set_force_scan("g", True)
+    await db.set_force_scan("g", db.FORCE_NOW)
 
 
 @pytest.mark.usefixtures("setup_db")

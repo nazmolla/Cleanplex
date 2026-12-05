@@ -239,9 +239,9 @@ async def test_reset_scan_job():
 
 async def test_set_force_scan():
     await _make_job("guid-force")
-    await db.set_force_scan("guid-force", True)
+    await db.set_force_scan("guid-force", db.FORCE_NOW)
     job = await db.get_scan_job_by_guid("guid-force")
-    assert job["force_scan"] == 1
+    assert job["force_scan"] == db.FORCE_NOW
 
 
 async def test_set_ignored():
@@ -620,17 +620,25 @@ async def test_claim_prefers_force_jobs_and_force_only_skips_the_rest():
         await _qjob(g)
     await db.queue_scan_jobs(["plain", "forced"])
     assert (await db.claim_next_scan_job(force_only=True)) is None
-    await db.set_force_scan("forced", True)
+    await db.set_force_scan("forced", db.FORCE_NOW)
     assert (await db.claim_next_scan_job(force_only=True))["plex_guid"] == "forced"
     assert (await db.claim_next_scan_job(force_only=True)) is None
     assert (await db.claim_next_scan_job())["plex_guid"] == "plain"
+
+
+async def test_force_only_does_not_claim_bulk_forced_jobs():
+    await _qjob("bulk")
+    await db.queue_scan_jobs(["bulk"])
+    await db.set_force_scan("bulk", db.FORCE_QUEUED)
+    assert await db.claim_next_scan_job(force_only=True) is None
+    assert (await db.claim_next_scan_job())["plex_guid"] == "bulk"
 
 
 async def test_claim_skips_ignored_jobs_unless_forced():
     for g in ("ign", "forced"):
         await _qjob(g)
     await db.queue_scan_jobs(["ign", "forced"])
-    await db.set_force_scan("forced", True)
+    await db.set_force_scan("forced", db.FORCE_NOW)
     await db.set_ignored("forced", True)  # forced on purpose: stays queued
     await db.set_ignored("ign", True)     # leaves the queue
     assert await _queue_guids() == ["forced"]

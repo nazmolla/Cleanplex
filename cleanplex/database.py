@@ -2621,7 +2621,7 @@ async def _refresh_job_summary_conn(conn, guids: list[str]) -> None:
         primary = rows[0]
         finished = max((r["finished_at"] for r in rows if r["finished_at"]), default=None)
         started = min((r["started_at"] for r in rows if r["started_at"]), default=None)
-        force = 1 if any(r["force_scan"] for r in rows) else 0
+        force = max((r["force_scan"] or 0 for r in rows), default=0)
         sv = max((r["scan_version"] or 0 for r in rows), default=0)
         err = next((r["error_msg"] for r in rows if r["status"] == "failed" and r["error_msg"]), None)
         prog = sum(float(r["progress"] or 0.0) for r in rows) / len(rows)
@@ -3401,9 +3401,9 @@ async def reset_interrupted_scans() -> int:
         return cursor.rowcount
 
 
-async def set_force_scan(plex_guid: str, force: bool, version_id: int | None = None) -> None:
-    """Set or unset the force_scan flag for one version or all versions of a title."""
-    val = 1 if force else 0
+async def set_force_scan(plex_guid: str, level: int, version_id: int | None = None) -> None:
+    """Set the force_scan level (0, FORCE_QUEUED or FORCE_NOW) for one version or all versions of a title."""
+    val = int(level)
     async with get_connection() as conn:
         if version_id is not None:
             await conn.execute("UPDATE title_versions SET force_scan=? WHERE id=?", (val, version_id))
@@ -3440,6 +3440,11 @@ async def set_ignored(plex_guid: str, ignored: bool) -> None:
 # Queue membership and order live in title_versions.queue_pos: a pending version with a position is
 # queued, lower runs first, force_scan versions run before the rest. Workers claim per version
 # with claim_next_scan_job so multi-version titles scan independently without double claiming.
+#
+# force_scan levels (#252): FORCE_NOW (a single title's Scan now) runs first and may run outside
+# the scan window; FORCE_QUEUED (a bulk Scan now) runs next but waits for the window like the rest.
+FORCE_QUEUED = 1
+FORCE_NOW = 2
 
 _QUEUE_ORDER = "COALESCE(v.force_scan,0) DESC, v.queue_pos, v.id"
 _QUEUE_SELECT_FROM = (
@@ -3451,13 +3456,16 @@ _QUEUE_SELECT_FROM = (
 # A forced version may belong to an ignored title; the user asked for that scan explicitly.
 _CLAIMABLE_WHERE = (
     "v.status='pending' AND v.queue_pos IS NOT NULL "
-    "AND (COALESCE(j.ignored,0)=0 OR COALESCE(v.force_scan,0)=1 OR COALESCE(j.force_scan,0)=1)"
+    "AND (COALESCE(j.ignored,0)=0 OR COALESCE(v.force_scan,0)>0 OR COALESCE(j.force_scan,0)>0)"
 )
 
 
 async def claim_next_scan_job(force_only: bool = False) -> dict | None:
-    """Atomically take the next queued version: mark it 'scanning' and return its joined row, or None."""
-    extra = " AND (COALESCE(v.force_scan,0)=1 OR COALESCE(j.force_scan,0)=1)" if force_only else ""
+    """Atomically take the next queued version: mark it 'scanning' and return its joined row, or None.
+
+    force_only (outside the scan window) claims only FORCE_NOW versions.
+    """
+    extra = f" AND (COALESCE(v.force_scan,0)={FORCE_NOW} OR COALESCE(j.force_scan,0)={FORCE_NOW})" if force_only else ""
     async with get_connection() as conn:
         cursor = await conn.execute(
             "UPDATE title_versions SET status='scanning', started_at=COALESCE(started_at, CURRENT_TIMESTAMP) "

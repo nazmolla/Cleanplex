@@ -76,7 +76,7 @@ async def test_force_scan_job_queues_and_flags_the_title():
     await _job("fg1")
     await scanner.force_scan_job("fg1")
     assert await _queued() == ["fg1"]
-    assert (await db.get_scan_job_by_guid("fg1"))["force_scan"] == 1
+    assert (await db.get_scan_job_by_guid("fg1"))["force_scan"] == db.FORCE_NOW
 
 
 async def test_force_scan_job_same_guid_twice_does_not_duplicate():
@@ -237,7 +237,7 @@ async def test_rebuild_queue_keeps_force_jobs_that_are_not_normally_eligible():
     """A force job whose rating is outside scan_ratings is dropped by the normal filter."""
     await db.set_setting("scan_ratings", '["R"]')
     await _job("forced", rating_key="7", content_rating="Not Rated")
-    await db.set_force_scan("forced", True)
+    await db.set_force_scan("forced", db.FORCE_NOW)
     await _job("plain", rating_key="8", content_rating="Not Rated")
 
     await scanner.rebuild_queue()
@@ -248,14 +248,14 @@ async def test_rebuild_queue_keeps_force_jobs_that_are_not_normally_eligible():
 async def test_rebuild_queue_keeps_force_jobs_in_excluded_libraries():
     await db.set_setting("excluded_library_ids", '["lib-x"]')
     await _job("forced", rating_key="7", library_id="lib-x")
-    await db.set_force_scan("forced", True)
+    await db.set_force_scan("forced", db.FORCE_NOW)
     await scanner.rebuild_queue()
     assert await _queued() == ["forced"]
 
 
 async def test_rebuild_queue_skips_ignored_force_jobs():
     await _job("forced", rating_key="7")
-    await db.set_force_scan("forced", True)
+    await db.set_force_scan("forced", db.FORCE_NOW)
     await db.set_ignored("forced", True)
     await scanner.rebuild_queue()
     assert await _queued() == []
@@ -264,7 +264,7 @@ async def test_rebuild_queue_skips_ignored_force_jobs():
 async def test_rebuild_queue_puts_force_jobs_first():
     await _job("plain", rating_key="99")
     await _job("forced", rating_key="1")
-    await db.set_force_scan("forced", True)
+    await db.set_force_scan("forced", db.FORCE_NOW)
     await scanner.rebuild_queue()
     assert await _queued() == ["forced", "plain"]
 
@@ -272,7 +272,7 @@ async def test_rebuild_queue_puts_force_jobs_first():
 async def test_force_job_interrupted_by_a_restart_is_requeued():
     """Scanning jobs are reset to pending at startup, keeping force_scan."""
     await _job("forced", rating_key="7")
-    await db.set_force_scan("forced", True)
+    await db.set_force_scan("forced", db.FORCE_NOW)
     await db.update_scan_job_status("forced", "scanning", progress=0.4)
 
     assert await db.reset_interrupted_scans() == 1

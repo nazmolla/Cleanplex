@@ -315,7 +315,7 @@ async def test_scanning_two_versions_creates_separate_segments_and_thumbnails(se
         ],
     }])
     v1, v2 = await db.get_title_versions("g1")
-    await db.set_force_scan("g1", True)
+    await db.set_force_scan("g1", db.FORCE_NOW)
 
     async def batch_for(path, step_ms, duration_ms, size, hardware=False):
         if path == str(f1):
