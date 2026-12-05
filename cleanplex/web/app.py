@@ -52,7 +52,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="Cleanplex",
         description="Plex content filter service",
-        version="0.2.6",
+        version="0.2.7",
     )
 
     @app.exception_handler(Exception)
