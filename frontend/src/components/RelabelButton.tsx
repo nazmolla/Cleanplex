@@ -27,7 +27,8 @@ function loadLabels(): Promise<string[]> {
 }
 
 // The detector tiers, highest first, in step with LABEL_SEVERITY in importers/_common.py
-// (#230). A label not listed is minimal; minimal labels keep this order, male chest last.
+// (#230). A label not listed is minimal. Inside a tier exposed labels come before covered
+// ones, so the bare male chest heads the minimal list.
 const TIERS = [
   { nameKey: 'relabel_tier_high' as const, noteKey: 'relabel_tier_high_note' as const, heading: 'text-red-300', bar: 'border-red-400/70',
     labels: ['FEMALE_GENITALIA_EXPOSED', 'MALE_GENITALIA_EXPOSED', 'FEMALE_BREAST_EXPOSED'] },
@@ -36,9 +37,9 @@ const TIERS = [
   { nameKey: 'relabel_tier_low' as const, noteKey: 'relabel_tier_low_note' as const, heading: 'text-sky-300', bar: 'border-sky-400/70',
     labels: ['FEMALE_GENITALIA_COVERED', 'FEMALE_BREAST_COVERED'] },
   { nameKey: 'relabel_tier_minimal' as const, noteKey: 'relabel_tier_minimal_note' as const, heading: 'text-gray-300', bar: 'border-hayaa-border',
-    labels: ['BUTTOCKS_COVERED', 'ANUS_COVERED', 'BELLY_COVERED', 'FEET_EXPOSED', 'FEET_COVERED',
-             'ARMPITS_EXPOSED', 'ARMPITS_COVERED', 'FACE_FEMALE', 'FACE_MALE',
-             'MALE_BREAST_EXPOSED', 'MALE_BREAST_COVERED'] },
+    labels: ['MALE_BREAST_EXPOSED', 'FEET_EXPOSED', 'ARMPITS_EXPOSED',
+             'MALE_BREAST_COVERED', 'BUTTOCKS_COVERED', 'ANUS_COVERED', 'BELLY_COVERED',
+             'FEET_COVERED', 'ARMPITS_COVERED', 'FACE_FEMALE', 'FACE_MALE'] },
 ]
 const TIER_OF: Record<string, number> = Object.fromEntries(
   TIERS.flatMap((t, i) => t.labels.map(l => [l, i])))

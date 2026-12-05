@@ -287,7 +287,7 @@ async def test_scanner_status_lists_the_queue_from_the_database_force_first(http
         await db.upsert_scan_job(plex_guid=guid, title=guid.upper(), file_path="/f", rating_key="1",
                                  library_id="1", library_title="L")
     await db.queue_scan_jobs(["a", "b", "c"])
-    await db.set_force_scan("c", True)
+    await db.set_force_scan("c", db.FORCE_NOW)
     with patch("cleanplex.web.routes.sessions.get_worker_pool_size", return_value=2), \
          patch("cleanplex.web.routes.sessions.is_paused", return_value=False):
         data = (await http_client.get("/api/sessions/scanner-status")).json()

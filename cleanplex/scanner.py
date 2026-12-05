@@ -125,7 +125,13 @@ def _valid_model_file(path: Path) -> bool:
         return False
     return not head.startswith(b"<")
 
+# Follows the scan window: workers set it when the window closes and lift it when it opens.
 _paused: bool = False
+# A manual pause (#252): until this epoch time (math.inf = until resumed) no job is claimed and
+# running scans, forced ones included, are re-queued. Persisted in the scan_paused_until setting
+# so a restart keeps it; workers never lift it early, unlike the window-driven _paused.
+_hold_until: float | None = None
+_HOLD_SETTING = "scan_paused_until"
 # Guids and version_ids this process's workers are scanning right now. Only used for in-process skip
 # requests; what the UI shows as "scanning" is read from the database (#174, #233).
 _current_guids: set[str] = set()
@@ -283,12 +289,48 @@ def resume_scanner() -> None:
     events.publish("scanner_changed")
 
 
-async def force_scan_job(plex_guid: str, version_id: int | None = None) -> None:
-    """Prioritize a title or specific version: set its force flag and move it to the end of the force group.
+def hold_active() -> bool:
+    """True while a manual pause holds."""
+    return _hold_until is not None and time.time() < _hold_until
 
-    Force jobs are claimed before normal ones and may run outside the scan window.
+
+def hold_until() -> float | None:
+    """End of the manual pause as an epoch time (math.inf = until resumed), or None if none holds."""
+    return _hold_until if hold_active() else None
+
+
+async def set_hold(until: float | None) -> None:
+    """Pause scanning until *until* (epoch seconds, math.inf = until resumed); None lifts the pause."""
+    global _hold_until
+    _hold_until = until
+    await db.set_setting(_HOLD_SETTING, "" if until is None else repr(until))
+    if until is None:
+        logger.info("Manual scan pause lifted")
+        await _notify_workers()
+    else:
+        logger.info("Scanning paused until %s", "resumed" if until == float("inf")
+                    else datetime.fromtimestamp(until).strftime("%Y-%m-%d %H:%M"))
+    events.publish("scanner_changed")
+
+
+async def load_hold() -> None:
+    """Read the manual pause from the database (an expired or unreadable value means none)."""
+    global _hold_until
+    raw = await db.get_setting(_HOLD_SETTING, "")
+    try:
+        until = float(raw) if raw else None
+    except ValueError:
+        until = None
+    _hold_until = until if until is not None and until > time.time() else None
+
+
+async def force_scan_job(plex_guid: str, version_id: int | None = None, level: int = db.FORCE_NOW) -> None:
+    """Prioritize a title or specific version: set its force level and move it to the end of the force group.
+
+    Force jobs are claimed before normal ones. FORCE_NOW (one title's Scan now) may run outside the
+    scan window; FORCE_QUEUED (a bulk Scan now) waits for it (#252).
     """
-    await db.set_force_scan(plex_guid, True, version_id=version_id)
+    await db.set_force_scan(plex_guid, level, version_id=version_id)
     if version_id is not None:
         vjob = await db.get_title_version(version_id)
         if vjob and vjob["status"] == "scanning":
@@ -322,7 +364,7 @@ async def _wait_for_work(timeout: float) -> None:
 
 
 def is_paused() -> bool:
-    return _paused
+    return _paused or hold_active()
 
 
 async def enqueue(plex_guid: str) -> None:
@@ -780,8 +822,10 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
 
     vid = int(job.get("version_id") or 0) or None
 
-    # force_scan overrides every gate below — the user explicitly requested this scan.
+    # force_scan overrides the gates below — the user explicitly requested this scan. Only a
+    # single title's Scan now (FORCE_NOW) also overrides the scan window (#252).
     is_force_scan = bool(job.get("force_scan", 0))
+    window_exempt = int(job.get("force_scan") or 0) >= db.FORCE_NOW
 
     if not is_force_scan:
         # Check if the title's library is excluded from scanning.
@@ -818,11 +862,11 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
                 await db.release_scan_job(plex_guid, requeue=False, version_id=vid)
                 return
 
-        # Don't scan outside the configured time window unless force-scanned.
-        if not config.is_scan_window():
-            logger.warning("Attempted to scan outside scan window (not force-scanned): %s. Re-queueing.", job["title"])
-            await db.release_scan_job(plex_guid, requeue=True, version_id=vid)
-            return
+    # Don't scan outside the configured time window unless one title was force-scanned.
+    if not window_exempt and not config.is_scan_window():
+        logger.warning("Attempted to scan outside scan window: %s. Re-queueing.", job["title"])
+        await db.release_scan_job(plex_guid, requeue=True, version_id=vid)
+        return
 
     file_path = job["file_path"]
     title = job["title"]
@@ -1096,9 +1140,10 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
                         await _notify_workers()
                         return
 
-                    # A forced scan ignores the scan window, so it ignores the window-driven pause
-                    # too: otherwise an idle worker's pause_scanner() aborts it (#201).
-                    if _paused and not is_force_scan:
+                    # A scan exempt from the window ignores the window-driven pause too: otherwise
+                    # an idle worker's pause_scanner() aborts it (#201). A manual pause stops every
+                    # scan (#252).
+                    if hold_active() or (_paused and not window_exempt):
                         # Re-queue for later
                         await db.release_scan_job(plex_guid, requeue=True, progress=idx / total_steps, version_id=vid)
                         await _notify_workers()
@@ -1106,7 +1151,7 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
                         return
 
                     # Periodically check the scan window; abort if it has ended.
-                    if idx % 5 == 0 and not is_force_scan and not config.is_scan_window():
+                    if idx % 5 == 0 and not window_exempt and not config.is_scan_window():
                         await db.release_scan_job(plex_guid, requeue=True, progress=idx / total_steps, version_id=vid)
                         await _notify_workers()
                         logger.info("Scan window ended during scan of '%s', re-queued", title)
@@ -1203,6 +1248,11 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
 async def _scanner_worker_loop(worker_id: int, get_config_fn) -> None:
     """Single scanner worker: claims queued jobs from the database and respects pause and the scan window."""
     while True:
+        # Re-read each round so a pause set before a restart holds and an expired one lifts.
+        await load_hold()
+        if hold_active():
+            await _wait_for_work(timeout=min(IDLE_POLL_S, max(1.0, _hold_until - time.time())))
+            continue
         config = await get_config_fn()
         in_window = config.is_scan_window()
 
@@ -1240,9 +1290,14 @@ async def _scanner_worker_loop(worker_id: int, get_config_fn) -> None:
         )
         await scan_video(plex_guid, config, version_id=vid)
 
-        # Clear force_scan flag after job completes
+        # Clear force_scan once the job is finished; a forced job re-queued by the window end or a
+        # manual pause keeps its place at the front (#252).
         if is_force_scan:
-            await db.set_force_scan(plex_guid, False, version_id=vid)
+            stopped_by_clock = hold_active() or (
+                int(job.get("force_scan") or 0) < db.FORCE_NOW and not (await get_config_fn()).is_scan_window())
+            after = await db.get_title_version(vid) if vid is not None and stopped_by_clock else None
+            if not (after and after.get("status") == "pending" and after.get("queue_pos") is not None):
+                await db.set_force_scan(plex_guid, 0, version_id=vid)
             logger.info(f"Cleared force_scan for {plex_guid} (version={vid})")
 
         await asyncio.sleep(1)  # Brief pause between scans

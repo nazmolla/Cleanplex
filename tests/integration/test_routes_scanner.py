@@ -78,22 +78,69 @@ async def test_scan_title_force_calls_force_scan_job(http_client):
 
 # ── POST /api/scan/pause ──────────────────────────────────────────────────────
 
-async def test_pause_scanner(http_client):
-    with patch("cleanplex.web.routes.scanner_routes.scan_mod.pause_scanner") as mock_pause:
-        resp = await http_client.post("/api/scan/pause")
+async def test_pause_scanner_holds_until_resumed_and_persists(http_client):
+    from cleanplex import scanner
+    resp = await http_client.post("/api/scan/pause")
     assert resp.status_code == 200
     assert resp.json()["paused"] is True
-    mock_pause.assert_called_once()
+    assert resp.json()["paused_until"] is None
+    assert scanner.hold_active() and scanner.is_paused()
+    assert await db.get_setting("scan_paused_until") == "inf"
+    # A restart re-reads the pause from the database (#252).
+    scanner._hold_until = None
+    await scanner.load_hold()
+    assert scanner.hold_active()
+    await http_client.post("/api/scan/resume")
+
+
+async def test_pause_scanner_until_time_ends_at_next_occurrence(http_client):
+    import time
+    from cleanplex import scanner
+    resp = await http_client.post("/api/scan/pause", json={"until": "01:00"})
+    assert resp.status_code == 200
+    until = resp.json()["paused_until"]
+    assert time.time() < until <= time.time() + 24 * 3600
+    assert time.localtime(until).tm_hour == 1 and time.localtime(until).tm_min == 0
+    assert scanner.hold_active()
+    await http_client.post("/api/scan/resume")
+
+
+async def test_pause_scanner_rejects_bad_time(http_client):
+    resp = await http_client.post("/api/scan/pause", json={"until": "soon"})
+    assert resp.status_code == 422
+
+
+async def test_expired_pause_lifts_itself():
+    import time
+    from cleanplex import scanner
+    await db.set_setting("scan_paused_until", repr(time.time() - 5))
+    await scanner.load_hold()
+    assert not scanner.hold_active()
 
 
 # ── POST /api/scan/resume ─────────────────────────────────────────────────────
 
-async def test_resume_scanner(http_client):
-    with patch("cleanplex.web.routes.scanner_routes.scan_mod.resume_scanner") as mock_resume:
-        resp = await http_client.post("/api/scan/resume")
+async def test_resume_scanner_lifts_manual_pause(http_client):
+    from cleanplex import scanner
+    await http_client.post("/api/scan/pause")
+    resp = await http_client.post("/api/scan/resume")
     assert resp.status_code == 200
     assert resp.json()["paused"] is False
-    mock_resume.assert_called_once()
+    assert not scanner.hold_active() and not scanner.is_paused()
+    assert await db.get_setting("scan_paused_until") == ""
+
+
+# ── Scan now levels (#252) ────────────────────────────────────────────────────
+
+async def test_bulk_scan_now_waits_for_the_window_but_single_does_not(http_client):
+    await _make_job("a")
+    await _make_job("b")
+    with patch("cleanplex.web.routes.scanner_routes.scan_mod.force_scan_job", new=AsyncMock()) as mock_force:
+        await http_client.post("/api/scan/titles", json={"plex_guids": ["a", "b"], "now": True})
+        assert {c.kwargs["level"] for c in mock_force.await_args_list} == {db.FORCE_QUEUED}
+        mock_force.reset_mock()
+        await http_client.post("/api/scan/titles", json={"plex_guids": ["a"], "now": True})
+        assert mock_force.await_args.kwargs["level"] == db.FORCE_NOW
 
 
 # ── POST /api/scan/skip-current ───────────────────────────────────────────────
@@ -191,7 +238,7 @@ async def test_scan_library_now_skips_ignored_jobs(http_client):
     with patch("cleanplex.web.routes.scanner_routes.scan_mod.force_scan_job", new=AsyncMock()) as mock_force:
         resp = await http_client.post("/api/scan/library/lib3", json={"now": True})
     assert resp.json()["queued"] == 1
-    mock_force.assert_awaited_once_with("keep")
+    mock_force.assert_awaited_once_with("keep", level=db.FORCE_NOW)
 
 
 async def test_scan_library_now_skips_out_of_scope_ratings(http_client):
@@ -203,7 +250,7 @@ async def test_scan_library_now_skips_out_of_scope_ratings(http_client):
         resp = await http_client.post("/api/scan/library/lib4", json={"now": True})
     assert resp.json()["queued"] == 1
     assert resp.json()["skipped_ineligible"] == 1
-    mock_force.assert_awaited_once_with("rated-r")
+    mock_force.assert_awaited_once_with("rated-r", level=db.FORCE_NOW)
 
 
 # ── POST /api/scan/titles (issue #79) ────────────────────────────────────────
@@ -228,7 +275,7 @@ async def test_scan_titles_now_forces_each_job(http_client):
         resp = await http_client.post("/api/scan/titles", json={"plex_guids": ["ep1"], "now": True})
 
     assert resp.status_code == 200
-    mock_force.assert_awaited_once_with("ep1")
+    mock_force.assert_awaited_once_with("ep1", level=db.FORCE_NOW)
 
 
 async def test_scan_titles_404_when_no_jobs_match(http_client):
