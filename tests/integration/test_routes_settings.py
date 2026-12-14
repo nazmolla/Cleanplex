@@ -226,7 +226,7 @@ async def test_get_thumbnail_serves_file(http_client):
 
 async def test_siglip_settings_have_defaults_and_persist(http_client):
     before = (await http_client.get("/api/settings")).json()
-    assert (before["siglip_enabled"], before["siglip_threshold"], before["siglip_min_hits"]) == ("0", "0.3", "2")
+    assert (before["siglip_enabled"], before["siglip_threshold"], before["siglip_min_hits"]) == ("1", "0.7", "3")
 
     resp = await http_client.put("/api/settings", json={"siglip_enabled": "1", "siglip_threshold": "0.35", "siglip_min_hits": "3"})
     after = (await http_client.get("/api/settings")).json()

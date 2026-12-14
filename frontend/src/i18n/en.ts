@@ -373,6 +373,10 @@ export const en = {
   settings_save: 'Save Settings',
   settings_restart_scanner: 'Restart Scanner',
   settings_restart_scanner_title: 'Restart the scanner pool — picks up config changes and reorders the queue',
+  settings_reset_defaults: 'Reset to default settings',
+  settings_reset_defaults_desc: 'Puts detection, playback and schedule settings back to their defaults. Your Plex connection, libraries, ratings, front door, users and Hayaa stay as they are.',
+  settings_reset_confirm: 'Yes, reset',
+  settings_reset_done: 'Settings reset',
   settings_restarting_msg: 'Restarting — queue will reorder within ~10s',
 
   // Bulk rescan

@@ -31,6 +31,11 @@ const defaultSettings = {
   scan_workers: '2',
   segment_gap_ms: '12000',
   segment_min_hits: '1',
+  siglip_enabled: '0',
+  siglip_threshold: '0.3',
+  ignore_credits: '1',
+  label_thresholds: '{}',
+  siglip_label_thresholds: '{}',
   scan_window_start: '23:00',
   scan_window_end: '06:00',
   log_level: 'INFO',
@@ -182,6 +187,20 @@ describe('Settings sections', () => {
 
     await waitFor(() => expect(mockApi.put).toHaveBeenCalled())
     expect(JSON.parse(mockApi.put.mock.calls[0][1].siglip_label_thresholds)).toEqual({})
+  })
+
+  it('resets to the default settings only after confirming (#256)', async () => {
+    mockApi.post.mockResolvedValue({})
+    renderSettings()
+    await waitFor(() => screen.getByDisplayValue('http://plex:32400'))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Maintenance' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Reset to default settings' }))
+    expect(mockApi.post).not.toHaveBeenCalledWith('/api/settings/reset')
+    fireEvent.click(screen.getByRole('button', { name: 'Yes, reset' }))
+
+    expect(await screen.findByText('Settings reset')).toBeInTheDocument()
+    expect(mockApi.post).toHaveBeenCalledWith('/api/settings/reset')
   })
 
   it('toggles ignoring end credits (#121)', async () => {

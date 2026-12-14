@@ -166,6 +166,25 @@ async def update_settings(payload: SettingsPayload):
     return {"ok": True}
 
 
+# What this install is connected to and what the user picked from their own libraries. A reset
+# keeps these; every other setting the Settings page saves goes back to its default.
+KEPT_ON_RESET = frozenset({
+    "plex_url", "plex_token", "excluded_library_ids", "scan_ratings", "nudenet_model_path", "profanity_wordlist",
+})
+
+
+@router.post("/reset")
+async def reset_settings():
+    """Put the preference settings back to their defaults."""
+    kept = set(KEPT_ON_RESET)
+    if await db.get_setting("nudenet_model_path", ""):
+        kept.add("nudenet_model")  # names the custom model's input size
+    defaults = {
+        k: v for k, v in db.DEFAULT_SETTINGS.items() if k in SettingsPayload.model_fields and k not in kept
+    }
+    return await update_settings(SettingsPayload(**defaults))
+
+
 class TestConnectionPayload(BaseModel):
     plex_url: str | None = None
     plex_token: str | None = None

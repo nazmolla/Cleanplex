@@ -427,11 +427,11 @@ DEFAULT_SETTINGS = {
     "plex_url": "",
     "plex_token": "",
     "poll_interval": "5",
-    "confidence_threshold": "0.6",
+    "confidence_threshold": "0.7",
     # JSON {label: threshold}; labels not listed inherit the global thresholds.
-    "label_thresholds": "{}",
-    "siglip_label_thresholds": "{}",
-    "ignore_credits": "1",
+    "label_thresholds": '{"MALE_GENITALIA_EXPOSED":0.8,"FEMALE_GENITALIA_EXPOSED":0.3,"FEMALE_BREAST_EXPOSED":0.5,"FEMALE_GENITALIA_COVERED":0.5,"FEET_EXPOSED":0.5,"BUTTOCKS_EXPOSED":0.5}',
+    "siglip_label_thresholds": '{"MALE_GENITALIA_EXPOSED":0.85,"FEMALE_GENITALIA_EXPOSED":0.45,"BUTTOCKS_EXPOSED":0.8,"FEMALE_BREAST_COVERED":0.8,"FEET_EXPOSED":0.5,"FEMALE_BREAST_EXPOSED":0.5}',
+    "ignore_credits": "0",
     "inference_threads": "0",
     "skip_buffer_ms": "3000",
     # Segment bounds are widened by these before matching, so a skip lands ahead of
@@ -439,22 +439,18 @@ DEFAULT_SETTINGS = {
     # skip_buffer_ms at migration time for installs that predate them.
     "pre_buffer_ms": "3000",
     "post_buffer_ms": "3000",
-    "scan_step_ms": "5000",
+    "scan_step_ms": "1000",
     "scan_workers": "2",
     "segment_gap_ms": "12000",
-    "segment_min_hits": "1",
+    "segment_min_hits": "3",
     # Dense re-sample of each flagged window for thumbnail and bounds, in ms; 0 = off.
     "refine_step_ms": "500",
-    # SigLIP fallback: off by default because enabling it downloads ~815 MB of
-    # model weights on the next scan. Its threshold is a softmax share, not a
-    # NudeNet confidence, so it is tuned separately from confidence_threshold.
-    # 0.3 from a 238-frame sample of this library: 54% of NudeNet-flagged thumbnails
-    # score >= 0.3 (that set includes NudeNet false positives); 1 of 11 ordinary
-    # frames did. Biased toward recall, since misses matter more than false hits.
-    "siglip_enabled": "0",
-    "siglip_threshold": "0.3",
+    # SigLIP fallback downloads ~815 MB of model weights on the first scan. Its threshold is a
+    # softmax share, not a NudeNet confidence, so it is tuned separately from confidence_threshold.
+    "siglip_enabled": "1",
+    "siglip_threshold": "0.7",
     # Consecutive SigLIP-only frames needed before a segment is written.
-    "siglip_min_hits": "2",
+    "siglip_min_hits": "3",
     # Use the host's hardware video decoder for scans when it has one (#107).
     "hw_decode": "1",
     "scan_window_start": "23:00",
@@ -463,7 +459,7 @@ DEFAULT_SETTINGS = {
     "hover_previews_enabled": "1",
     # Also render previews whenever the scan queue is empty, not only inside the window.
     "hover_when_idle": "1",
-    "verifier_loss_pct": "0",
+    "verifier_loss_pct": "5",
     # Stream proxy enforcement (#184). Mute segments cannot be muted by editing a playlist:
     # "cut" removes them like skips, "leave" plays them unfiltered on edited streams.
     "enforcement_mute_mode": "leave",
@@ -477,7 +473,7 @@ DEFAULT_SETTINGS = {
     "log_level": "INFO",
     "excluded_library_ids": "[]",
     "scan_ratings": "[]",  # empty = scan all ratings
-    "scan_labels": "[\"FEMALE_BREAST_EXPOSED\",\"FEMALE_GENITALIA_EXPOSED\",\"MALE_GENITALIA_EXPOSED\",\"ANUS_EXPOSED\",\"BUTTOCKS_EXPOSED\"]",
+    "scan_labels": '["FEMALE_BREAST_EXPOSED","FEMALE_GENITALIA_EXPOSED","ANUS_EXPOSED","BUTTOCKS_EXPOSED","MALE_GENITALIA_EXPOSED","FEMALE_GENITALIA_COVERED","FEET_EXPOSED","FEMALE_BREAST_COVERED"]',
     "nudenet_model": "320n",
     # Empty means "use subtitle_scanner.DEFAULT_WORDLIST"; a JSON array overrides it.
     "profanity_wordlist": "",
