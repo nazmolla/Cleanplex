@@ -413,6 +413,26 @@ async def test_partly_released_titles_are_pulled_first_next_time(tmp_path):
     assert json.loads(await db.get_setting("hayaa_partial")) == []
 
 
+@pytest.mark.parametrize("status", ["pending", "scanning", "failed"])
+async def test_sync_during_a_rescan_retracts_nothing(tmp_path, status):
+    """A scan clears the title's segments before it finds them again; that is not a withdrawal."""
+    fake = FakeApi()
+    await _linked_title(tmp_path, fake)
+    await db.update_scan_job_status("g1", "done", progress=1.0, scan_version=3)
+    await db.insert_segment("g1", "Film", 100_000, 110_000, labels="BUTTOCKS_EXPOSED", severity="medium")
+    await hs.run_sync(manual=True)
+    detect_id = fake.pushed[0]["id"]
+    fake.pushed.clear()
+    await db.update_scan_job_status("g1", status, progress=0.0)
+    await db.delete_segments_for_guid("g1")
+    await hs.run_sync(manual=True)
+    assert [o for o in fake.pushed if o["kind"] == "retract"] == []
+    # Once the scan finishes, what it no longer finds is withdrawn.
+    await db.update_scan_job_status("g1", "done", progress=1.0, scan_version=4)
+    await hs.run_sync(manual=True)
+    assert [o["retracts"] for o in fake.pushed if o["kind"] == "retract"] == [[detect_id]]
+
+
 async def test_deleting_own_segment_retracts_it_on_the_next_sync(tmp_path):
     fake = FakeApi()
     await _linked_title(tmp_path, fake)
