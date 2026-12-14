@@ -70,7 +70,7 @@ async def test_config_load_parses_threshold_maps_and_ignores_garbage():
     cfg = await Config.load()
     assert cfg.label_thresholds == {"BUTTOCKS_EXPOSED": 0.7}
     assert cfg.siglip_label_thresholds == {}
-    assert cfg.ignore_credits is True
+    assert cfg.ignore_credits is False
 
 
 # ── credits marker ──────────────────────────────────────────────────────────────

@@ -367,6 +367,10 @@ export const ar: DictionarySchema<typeof en> = {
   settings_save: 'حفظ الإعدادات',
   settings_restart_scanner: 'إعادة تشغيل الماسح',
   settings_restart_scanner_title: 'إعادة تشغيل الماسح لتطبيق تغييرات الإعدادات وإعادة ترتيب قائمة الانتظار',
+  settings_reset_defaults: 'استعادة الإعدادات الافتراضية',
+  settings_reset_defaults_desc: 'يعيد إعدادات الكشف والتشغيل والجدولة إلى قيمها الافتراضية. يبقى اتصال Plex والمكتبات والتصنيفات العمرية والبوابة الأمامية والمستخدمون وHayaa كما هي.',
+  settings_reset_confirm: 'نعم، استعد',
+  settings_reset_done: 'تمت استعادة الإعدادات',
   settings_restarting_msg: 'جارٍ إعادة التشغيل — ستُعاد جدولة قائمة الانتظار خلال نحو 10 ثوانٍ',
 
   // Bulk rescan

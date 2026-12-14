@@ -18,7 +18,7 @@ async def test_config_load_returns_defaults():
     config = await Config.load()
     # Default settings seeded by init_db
     assert config.poll_interval == 5
-    assert config.confidence_threshold == pytest.approx(0.6)
+    assert config.confidence_threshold == pytest.approx(0.7)
     assert config.skip_buffer_ms == 3000
     assert config.scan_workers == 2
     assert config.log_level == "INFO"

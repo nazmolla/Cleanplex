@@ -78,29 +78,29 @@ const DEFAULT: Settings = {
   plex_url: '',
   plex_token: '',
   poll_interval: '5',
-  confidence_threshold: '0.6',
+  confidence_threshold: '0.7',
   pre_buffer_ms: '3000',
   post_buffer_ms: '3000',
-  scan_step_ms: '5000',
+  scan_step_ms: '1000',
   scan_workers: '2',
   nudenet_model: '320n',
   nudenet_model_path: '',
   segment_gap_ms: '12000',
-  segment_min_hits: '1',
+  segment_min_hits: '3',
   refine_step_ms: '500',
   scan_window_start: '23:00',
   scan_window_end: '06:00',
   log_level: 'INFO',
   excluded_library_ids: '[]',
   scan_ratings: '[]',
-  scan_labels: '["FEMALE_BREAST_EXPOSED","FEMALE_GENITALIA_EXPOSED","MALE_GENITALIA_EXPOSED","ANUS_EXPOSED","BUTTOCKS_EXPOSED"]',
-  siglip_enabled: '0',
-  siglip_threshold: '0.3',
-  siglip_min_hits: '2',
-  ignore_credits: '1',
-  verifier_loss_pct: '0',
-  label_thresholds: '{}',
-  siglip_label_thresholds: '{}',
+  scan_labels: '["FEMALE_BREAST_EXPOSED","FEMALE_GENITALIA_EXPOSED","ANUS_EXPOSED","BUTTOCKS_EXPOSED","MALE_GENITALIA_EXPOSED","FEMALE_GENITALIA_COVERED","FEET_EXPOSED","FEMALE_BREAST_COVERED"]',
+  siglip_enabled: '1',
+  siglip_threshold: '0.7',
+  siglip_min_hits: '3',
+  ignore_credits: '0',
+  verifier_loss_pct: '5',
+  label_thresholds: '{"MALE_GENITALIA_EXPOSED":0.8,"FEMALE_GENITALIA_EXPOSED":0.3,"FEMALE_BREAST_EXPOSED":0.5,"FEMALE_GENITALIA_COVERED":0.5,"FEET_EXPOSED":0.5,"BUTTOCKS_EXPOSED":0.5}',
+  siglip_label_thresholds: '{"MALE_GENITALIA_EXPOSED":0.85,"FEMALE_GENITALIA_EXPOSED":0.45,"BUTTOCKS_EXPOSED":0.8,"FEMALE_BREAST_COVERED":0.8,"FEET_EXPOSED":0.5,"FEMALE_BREAST_EXPOSED":0.5}',
   hw_decode: '1',
   hover_previews_enabled: '1',
   hover_when_idle: '1',
@@ -191,6 +191,9 @@ export default function SettingsPage() {
   const [libraryRatings, setLibraryRatings] = useState<LibraryRating[]>([])
   const [restarting, setRestarting] = useState(false)
   const [restarted, setRestarted] = useState(false)
+  const [confirmingReset, setConfirmingReset] = useState(false)
+  const [resetting, setResetting] = useState(false)
+  const [wasReset, setWasReset] = useState(false)
   // The open section lives in ?section= so it can be linked (e.g. /users redirects here).
   const [params, setParams] = useSearchParams()
   const section = resolveSection(params.get('section'))
@@ -286,6 +289,21 @@ export default function SettingsPage() {
       setTimeout(() => setRestarted(false), 5000)
     } finally {
       setRestarting(false)
+    }
+  }
+
+  const resetToDefaults = async () => {
+    setResetting(true)
+    try {
+      await api.post('/api/settings/reset')
+      const settings = { ...DEFAULT, ...(await api.get<Settings>('/api/settings')) }
+      setForm(settings)
+      setSavedForm(settings)
+      setConfirmingReset(false)
+      setWasReset(true)
+      setTimeout(() => setWasReset(false), 5000)
+    } finally {
+      setResetting(false)
     }
   }
 
@@ -695,6 +713,29 @@ export default function SettingsPage() {
             <>
               <Card title={t('settings_rescan_titles')} desc={t('settings_rescan_titles_desc')}>
                 <BulkRescan libraries={libraries} />
+              </Card>
+              <Card title={t('settings_reset_defaults')} desc={t('settings_reset_defaults_desc')}>
+                <div className="flex flex-wrap items-center gap-3">
+                  {confirmingReset ? (
+                    <>
+                      <button onClick={resetToDefaults} disabled={resetting} className="btn-primary text-sm">
+                        {t('settings_reset_confirm')}
+                      </button>
+                      <button onClick={() => setConfirmingReset(false)} disabled={resetting} className="btn-outline text-sm">
+                        {t('common_cancel')}
+                      </button>
+                    </>
+                  ) : (
+                    <button onClick={() => setConfirmingReset(true)} className="btn-outline text-sm">
+                      {t('settings_reset_defaults')}
+                    </button>
+                  )}
+                  {wasReset && (
+                    <span className="flex items-center gap-1.5 text-sm text-green-400">
+                      <CheckCircle2 size={15} /> {t('settings_reset_done')}
+                    </span>
+                  )}
+                </div>
               </Card>
               <Card title={t('settings_restart_scanner')} desc={t('settings_restart_scanner_title')}>
                 <div className="flex flex-wrap items-center gap-3">
