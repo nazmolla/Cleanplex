@@ -29,6 +29,10 @@ def _secs(ms: int) -> float:
     return round(ms / 1000.0, 3)
 
 
+# Observation kinds derived from a title's local segments.
+SEGMENT_KINDS = ("detect", "clean", "reject", "label")
+
+
 class PushPlanner:
     """Derives outgoing observations for a title and diffs them against its sent-ledger."""
 
@@ -144,8 +148,13 @@ class PushPlanner:
         desired: dict[str, Observation],
         ledger: list[LedgerEntry],
         title_key: str,
+        settled: bool = True,
     ) -> PushPlan:
-        """Diff one title's desired observations against what was sent."""
+        """Diff one title's desired observations against what was sent.
+
+        While a title is not settled its segments may simply not be there yet, so what came from
+        them is not withdrawn until a scan finishes.
+        """
         live = {r.base_id: r for r in ledger if r.live and r.kind != "retract"}
         generations: dict[str, int] = {}
         for r in ledger:
@@ -159,7 +168,10 @@ class PushPlanner:
             oid = base if gen == 0 else f"{base}-{gen}"
             push.append(obs.to_wire(oid))
             rows.append((oid, base, title_key, obs.kind))
-        retract = sorted(r.obs_id for base, r in live.items() if base not in desired)
+        retract = sorted(
+            r.obs_id for base, r in live.items()
+            if base not in desired and (settled or r.kind not in SEGMENT_KINDS)
+        )
         for i in range(0, len(retract), OBS_PER_PUSH):
             chunk = retract[i:i + OBS_PER_PUSH]
             rid = obs_id("retract", *chunk)

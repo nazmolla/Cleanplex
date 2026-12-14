@@ -137,7 +137,10 @@ class HayaaPusher:
             want = self._planner.desired_observations(
                 key, t, title_segs, claims_by_key.get(key, []), overrides, detector
             )
-            plan = self._planner.plan_push(want, ledger.get(key, []), key)
+            # Scanning, or queued or failed after an earlier scan: a scan clears segments before
+            # it finds them again. A title never scanned only has segments the user can edit.
+            settled = t.status == "done" or (t.scan_version == 0 and t.status != "scanning")
+            plan = self._planner.plan_push(want, ledger.get(key, []), key, settled=settled)
             if not plan.observations:
                 continue
             if (
