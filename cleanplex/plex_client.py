@@ -732,8 +732,10 @@ class PlexClient:
             sep = "&" if "?" in url else "?"
             url = f"{url}{sep}X-Plex-Token={self.token}"
 
-        resp = await self._http.get(url)
-        if resp.status_code >= 400:
+        # Plex redirects (302) to its image service when it has not stored a title's artwork locally yet
+        # (new or just-refreshed titles, #261). The Location carries no token, so following it is safe.
+        resp = await self._http.get(url, follow_redirects=True)
+        if not resp.is_success or not resp.content:
             return b"", ""
 
         return resp.content, resp.headers.get("content-type", "image/jpeg")
