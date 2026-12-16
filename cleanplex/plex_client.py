@@ -7,7 +7,6 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any
 
 # TTL for per-show metadata cache; 10 minutes is long enough to cover a full
@@ -745,56 +744,65 @@ class PlexClient:
         pattern = r"\n*\[\[CLEANPLEX\]\].*?\[\[/CLEANPLEX\]\]\n*"
         return re.sub(pattern, "\n", summary or "", flags=re.S).strip()
 
-    def _build_cleanplex_block(
-        self, status: str, segment_count: int, last_scan: str | None = None, details: list[str] | None = None
-    ) -> str:
-        """Build the marked block. *details* replaces the status/count/time lines with ready-made ones."""
-        if details is not None:
-            return "\n".join(["[[CLEANPLEX]]", *details, "[[/CLEANPLEX]]"])
-        stamp = last_scan or datetime.now().strftime("%Y-%m-%d %H:%M")
-        return (
-            "[[CLEANPLEX]]\n"
-            "Cleanplex Scan\n"
-            f"Status: {status}\n"
-            f"Segments: {segment_count}\n"
-            f"Last Scan: {stamp}\n"
-            "[[/CLEANPLEX]]"
-        )
+    # Chunk size for library listings: one request per 500 items keeps each response small.
+    _LISTING_CHUNK = 500
 
-    async def update_cleanplex_summary(
-        self,
-        rating_key: str,
-        status: str,
-        segment_count: int,
-        last_scan: str | None = None,
-        details: list[str] | None = None,
-    ) -> bool:
-        """Insert/update a marker-based Cleanplex block in Plex summary metadata.
+    async def find_cleanplex_summaries(self) -> list[dict]:
+        """Movies and episodes whose Plex summary still carries a Cleanplex block (#259).
 
-        Nothing is written when the item already carries exactly this block, so a refresh
-        that changes nothing costs no Plex metadata edit.
+        Returns [{rating_key, section_id, type (1 movie, 4 episode), title, summary}], read in chunks per section.
         """
-        try:
-            srv = await asyncio.to_thread(self._get_server)
-            item = await asyncio.to_thread(srv.fetchItem, int(rating_key))
-            current_summary = getattr(item, "summary", "") or ""
+        headers = {"Accept": "application/json", "X-Plex-Token": self.token}
+        resp = await self._http.get(f"{self.url}/library/sections", headers=headers)
+        resp.raise_for_status()
+        found: list[dict] = []
+        for section in resp.json().get("MediaContainer", {}).get("Directory", []):
+            item_type = {"movie": 1, "show": 4}.get(section.get("type"))
+            if item_type is None:
+                continue
+            start = 0
+            while True:
+                page = await self._http.get(
+                    f"{self.url}/library/sections/{section['key']}/all",
+                    params={"type": item_type},
+                    headers={**headers, "X-Plex-Container-Start": str(start),
+                             "X-Plex-Container-Size": str(self._LISTING_CHUNK)},
+                    timeout=60,
+                )
+                page.raise_for_status()
+                items = page.json().get("MediaContainer", {}).get("Metadata", [])
+                for item in items:
+                    if "[[CLEANPLEX]]" in (item.get("summary") or ""):
+                        found.append({
+                            "rating_key": str(item["ratingKey"]),
+                            "section_id": str(section["key"]),
+                            "type": item_type,
+                            "title": item.get("title") or "",
+                            "summary": item["summary"],
+                        })
+                if len(items) < self._LISTING_CHUNK:
+                    break
+                start += self._LISTING_CHUNK
+        return found
 
-            base_summary = self._strip_cleanplex_block(current_summary)
-            cleanplex_block = self._build_cleanplex_block(status, segment_count, last_scan, details)
-            if details is not None and cleanplex_block in current_summary:
-                return True
-            new_summary = f"{base_summary}\n\n{cleanplex_block}".strip() if base_summary else cleanplex_block
+    async def remove_cleanplex_summary(self, item: dict, refresh: bool = True) -> str:
+        """Write *item*'s summary back without the Cleanplex block, unlock it, and refresh the item's metadata.
 
-            try:
-                await asyncio.to_thread(item.editSummary, new_summary)
-            except Exception:
-                await asyncio.to_thread(item.edit, summary=new_summary)
-
-            logger.info("Updated Plex summary metadata for rating_key=%s", rating_key)
-            return True
-        except Exception as exc:
-            logger.warning("Failed to update Plex summary metadata for rating_key=%s: %s", rating_key, exc)
-            return False
+        *item* is an entry from find_cleanplex_summaries. The field is unlocked so the library's agent can
+        replace the text on the refresh; returns the summary that was written.
+        """
+        base = self._strip_cleanplex_block(item["summary"])
+        params = {"X-Plex-Token": self.token}
+        resp = await self._http.put(
+            f"{self.url}/library/sections/{item['section_id']}/all",
+            params={**params, "type": item["type"], "id": item["rating_key"],
+                    "summary.value": base, "summary.locked": 0},
+        )
+        resp.raise_for_status()
+        if refresh:
+            resp = await self._http.put(f"{self.url}/library/metadata/{item['rating_key']}/refresh", params=params)
+            resp.raise_for_status()
+        return base
 
     async def get_markers(self, rating_key: str) -> list[dict]:
         """Return intro/credits markers for a Plex item as a list of dicts.

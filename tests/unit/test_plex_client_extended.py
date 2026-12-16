@@ -256,40 +256,6 @@ def test_invalidate_clears_server():
     assert c._server is None
 
 
-# ── update_cleanplex_summary ──────────────────────────────────────────────────
-
-async def test_update_cleanplex_summary_success():
-    c = _make_client()
-    srv = _mock_server()
-
-    mock_item = MagicMock()
-    mock_item.summary = "Original summary."
-    mock_item.editSummary = MagicMock()
-
-    call_no = 0
-
-    async def fake_to_thread(func, *args, **kwargs):
-        nonlocal call_no
-        call_no += 1
-        if call_no == 1:
-            return srv
-        if "fetchItem" in str(func) or (args and isinstance(args[0], int)):
-            return mock_item
-        return None
-
-    with patch("cleanplex.plex_client.asyncio.to_thread", side_effect=fake_to_thread):
-        result = await c.update_cleanplex_summary("42", "Scanned", 3)
-
-    assert result is True
-
-
-async def test_update_cleanplex_summary_returns_false_on_exception():
-    c = _make_client()
-    with patch("cleanplex.plex_client.asyncio.to_thread", side_effect=Exception("fetch failed")):
-        result = await c.update_cleanplex_summary("42", "Scanned", 3)
-    assert result is False
-
-
 async def test_get_active_sessions_reads_a_real_plexapi_session_with_its_audio_language():
     """Regression for #182: plexapi's audioStreams is a method; a list-shaped fake hid that it was iterated unbound."""
     import xml.etree.ElementTree as ET
