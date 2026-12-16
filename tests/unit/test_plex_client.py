@@ -59,24 +59,6 @@ def test_strip_cleanplex_block_empty_string():
     assert c._strip_cleanplex_block("") == ""
 
 
-# ── _build_cleanplex_block ─────────────────────────────────────────────────────
-
-def test_build_cleanplex_block_contains_required_fields():
-    c = PlexClient("http://plex:32400", "t")
-    block = c._build_cleanplex_block("Scanned", 5, "2025-01-01 10:00")
-    assert "[[CLEANPLEX]]" in block
-    assert "[[/CLEANPLEX]]" in block
-    assert "Status: Scanned" in block
-    assert "Segments: 5" in block
-    assert "2025-01-01 10:00" in block
-
-
-def test_build_cleanplex_block_uses_current_timestamp_when_none():
-    c = PlexClient("http://plex:32400", "t")
-    block = c._build_cleanplex_block("Pending", 0, last_scan=None)
-    assert "Last Scan:" in block
-
-
 # ── get_episode_show_art cache ─────────────────────────────────────────────────
 
 async def test_get_episode_show_art_caches_result():

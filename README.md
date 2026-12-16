@@ -47,7 +47,7 @@ While someone watches, the service polls Plex (every 5 s by default, tighter as 
 A full browser interface at `http://your-server:7979`. Every page updates live: the server pushes changes (scans, new segments, synced titles, skips, active streams, user and marker changes) over Server-Sent Events, so nothing needs a manual refresh. Pages: Dashboard, Library, Segments, Markers, Analytics, Users and Settings (see [Web UI Pages](#web-ui-pages)).
 
 ### 4. Plex integration
-Cleanplex also writes a short **"Cleanplex scan:" block into each scanned title's Plex summary** (status, segment count and what found them, false positives and corrections). It is refreshed a couple of seconds after scans, deletes, false-positive marks, relabels and imports, and only touches its own block.
+Cleanplex leaves your Plex metadata alone: scan results are shown in Cleanplex itself. Earlier versions wrote a "Cleanplex scan:" block into each scanned title's Plex summary and, by doing so, locked the summary so your agent could no longer update the plot. To remove those blocks, unlock the summaries and let Plex refresh them, run `python scripts/remove-plex-summary-blocks.py --dry-run` and then without `--dry-run` with Cleanplex's Python, from a source checkout (`--db` points at the Cleanplex database if it is not in `~/.cleanplex`). It saves every original summary to a JSON file first.
 
 ## Requirements
 

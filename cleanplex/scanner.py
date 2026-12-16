@@ -19,7 +19,7 @@ import httpx
 import cleanplex.plex_client as plex_mod
 
 from .frame_extractor import extract_frames_batch, extract_frames_window, get_duration_ms
-from . import events, plex_summary, segment_files, siglip_detector, verifier
+from . import events, segment_files, siglip_detector, verifier
 from .segment_refine import REFINE_MAX_FRAMES, dense_hits  # noqa: F401 (REFINE_MAX_FRAMES is re-exported)
 from .logger import get_logger
 from . import database as db
@@ -1218,9 +1218,6 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
             await hayaa_sync.apply_titles([plex_guid], config)
         except Exception as exc:
             logger.warning("Hayaa apply after scan failed for %s: %s", title, exc)
-
-        if rating_key:
-            await plex_summary.refresh_now(plex_guid)
 
         logger.info("Scan complete: %s — found %d segment(s)", title, segments_inserted)
 

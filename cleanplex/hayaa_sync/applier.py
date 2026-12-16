@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from .. import database as db
-from .. import events, plex_summary, segment_files
+from .. import events, segment_files
 from ..logger import get_logger
 from .models import (
     DISAGREE_MIN_SAMPLES,
@@ -225,7 +225,6 @@ class ClaimApplier:
 
         for guid in changed:
             events.publish("segments_changed", guid=guid)
-            plex_summary.refresh_soon(guid)
         return counts
 
     async def check_disagreement(self) -> None:
