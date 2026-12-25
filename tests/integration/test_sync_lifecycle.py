@@ -248,3 +248,20 @@ async def test_sweep_deletes_the_files_of_purged_marks(http_client, tmp_path):
     assert not thumb.exists()
     assert report["purged_segments"] == 1
     assert len(await db.get_removed_segments("gone")) == 1
+
+
+# ── Plex guid changes keep the scan ───────────────────────────────────────────
+
+async def test_sync_keeps_the_scan_when_plex_changes_the_guid(http_client):
+    await _job("plex://movie/abc", "/m/film.mkv", rating_key="75159")
+    await db.update_scan_job_status("plex://movie/abc", "done", progress=1.0)
+    await db.insert_segment("plex://movie/abc", "Film", 0, 5000, 0.9)
+
+    await _sync(http_client, [_item("imdb://tt0078846", "/m/film.mkv", rating_key="75159")])
+
+    assert await db.get_scan_job_by_guid("plex://movie/abc") is None
+    assert await _status("imdb://tt0078846") == "done"
+    assert len(await db.get_segments_for_guid("imdb://tt0078846")) == 1
+    async with db.get_connection() as conn:
+        removed = await conn.execute_fetchall("SELECT COUNT(*) AS n FROM removed_titles")
+    assert removed[0]["n"] == 0

@@ -162,6 +162,13 @@ async def sync_library(library_id: str):
         # Sync all titles regardless of scan_ratings — the scanner applies that
         # filter when deciding what to scan, not at discovery time.
         file_items = [i for i in items if i.file_path]
+        # Titles whose guid changed in Plex keep their scans under the new guid; ones mid-scan
+        # wait for the next pass, so neither the new guid is added nor the old one removed.
+        moved, held = await db.rekey_moved_titles(library_id, [(i.rating_key, i.plex_guid) for i in file_items])
+        if moved:
+            logger.info(f"Library {library_id} sync: kept the scans of {len(moved)} titles whose Plex guid changed")
+        held_new = set(held.values())
+        file_items = [i for i in file_items if i.plex_guid not in held_new]
         existing_guids = await db.get_existing_guids([i.plex_guid for i in file_items])
         # Read before the refresh below overwrites the stored paths (#190).
         failed_before = await db.get_failed_jobs_for_library(library_id)
@@ -176,7 +183,7 @@ async def sync_library(library_id: str):
 
         # Remove DB entries for titles Plex no longer reports in this library
         # (e.g. deleted files or removed duplicates).
-        plex_guids = [i.plex_guid for i in file_items]
+        plex_guids = [i.plex_guid for i in file_items] + list(held)
         removed = await db.remove_titles_not_in(library_id, plex_guids)
         if removed:
             logger.info(f"Library {library_id} sync: removed {removed} stale titles")

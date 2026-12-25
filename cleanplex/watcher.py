@@ -277,9 +277,18 @@ async def library_watcher_loop(get_config_fn, get_client_fn) -> None:
                 if section.section_id in excluded:
                     continue
                 items = await client.get_library_items(section.section_id)
+                # Keep the scans of titles whose guid changed in Plex (matched, rematched, or a
+                # plex:// guid replaced by the IMDb id) instead of queueing the same file again.
+                moved, held = await db.rekey_moved_titles(
+                    section.section_id, [(i.rating_key, i.plex_guid) for i in items if i.file_path]
+                )
+                if moved:
+                    logger.info("Kept the scans of %d title(s) whose Plex guid changed", len(moved))
+                held_new = set(held.values())
                 candidates = [
                     i for i in items
                     if i.file_path and rating_allowed(i.content_rating, scan_ratings)
+                    and i.plex_guid not in held_new
                 ]
                 # One chunked query for the whole section instead of one per item (#162).
                 known = await db.get_scan_jobs_by_guids([i.plex_guid for i in candidates])

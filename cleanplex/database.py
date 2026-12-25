@@ -1597,6 +1597,77 @@ async def archive_version_segments(conn, version_ids: list[int]) -> None:
         await conn.execute(f"DELETE FROM segments WHERE version_id IN ({_in(chunk)})", chunk)
 
 
+# Every table that stores a title's plex_guid; rekey_moved_titles moves them together.
+_GUID_KEYED_TABLES = (
+    "title_versions", "segments", "removed_segments", "segment_feedback", "skip_events",
+    "plex_markers", "hayaa_titles", "hayaa_claims", "plex_title_cache",
+)
+
+
+async def rekey_moved_titles(library_id: str, listing: list[tuple[str, str]]) -> tuple[dict[str, str], dict[str, str]]:
+    """Move titles whose Plex guid changed to their new guid, keeping their scans; return (moved, held).
+
+    Plex can report a new guid for the same item: an unmatched ``local://`` item that gets matched,
+    a ``plex://`` guid replaced by the IMDb id once Plex fetches it, a Fix Match. Without this the
+    sync archived the old title and queued the same file again for a full scan. A stored title
+    moves when Plex lists its rating key under another guid and no longer lists its own.
+
+    *listing* is the library's current ``(rating_key, plex_guid)`` pairs. *moved* maps old to new
+    guid for the titles moved now. *held* maps the same for titles mid-scan (the scanner writes
+    under the old guid), left alone for this pass: callers neither add the new guid nor remove
+    the old one, and the next pass moves them.
+    """
+    listed = {g for _, g in listing}
+    by_rk: dict[str, set[str]] = {}
+    for rk, g in listing:
+        if rk:
+            by_rk.setdefault(str(rk), set()).add(g)
+    moved: dict[str, str] = {}
+    held: dict[str, str] = {}
+    if not by_rk:
+        return moved, held
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT plex_guid, rating_key, status FROM scan_jobs WHERE library_id=?", (library_id,)
+        )
+        per_rk: dict[str, list] = {}
+        for r in rows:
+            per_rk.setdefault(str(r["rating_key"] or ""), []).append(r)
+        for rk, jobs in per_rk.items():
+            new_guids = by_rk.get(rk)
+            # Only an unambiguous move: one stored title and one listed guid for the rating key.
+            if not rk or not new_guids or len(new_guids) != 1 or len(jobs) != 1:
+                continue
+            old, new = jobs[0]["plex_guid"], next(iter(new_guids))
+            if old == new or old in listed:
+                continue
+            busy = jobs[0]["status"] == "scanning" or await conn.execute_fetchall(
+                "SELECT 1 FROM title_versions WHERE plex_guid=? AND status='scanning' LIMIT 1", (old,)
+            )
+            if busy:
+                held[old] = new
+                continue
+            dup = await conn.execute_fetchall("SELECT status FROM scan_jobs WHERE plex_guid=?", (new,))
+            if dup:
+                # A row under the new guid already exists (added before this fix ran). Replace it only
+                # when it holds nothing worth keeping; otherwise leave both alone.
+                worth = dup[0]["status"] in ("scanning", "done") or await conn.execute_fetchall(
+                    "SELECT 1 FROM title_versions WHERE plex_guid=? AND status IN ('scanning','done') "
+                    "UNION ALL SELECT 1 FROM segments WHERE plex_guid=? LIMIT 1",
+                    (new, new),
+                )
+                if worth:
+                    continue
+                await conn.execute("DELETE FROM title_versions WHERE plex_guid=?", (new,))
+                await conn.execute("DELETE FROM scan_jobs WHERE plex_guid=?", (new,))
+            for table in _GUID_KEYED_TABLES:
+                await conn.execute(f"UPDATE {table} SET plex_guid=? WHERE plex_guid=?", (new, old))
+            await conn.execute("UPDATE scan_jobs SET plex_guid=? WHERE plex_guid=?", (new, old))
+            moved[old] = new
+        await conn.commit()
+    return moved, held
+
+
 async def remove_titles_not_in(library_id: str, keep_guids: list[str]) -> int:
     """Remove a library's titles that Plex no longer reports; return how many titles were removed.
 
