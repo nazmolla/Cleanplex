@@ -173,6 +173,29 @@ async def test_fetch_image_404_returns_empty():
     assert ct == ""
 
 
+async def test_fetch_image_follows_plex_redirect_to_its_image_service():
+    """#261: Plex answers 302 to images.plex.tv for artwork it has not stored locally."""
+    seen = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url)
+        if req.url.host == "plex":
+            return httpx.Response(302, headers={"Location": "https://images.plex.tv/photo?url=x"})
+        return httpx.Response(200, content=b"poster", headers={"content-type": "image/jpeg"})
+
+    c = PlexClient("http://plex:32400", "t")
+    c._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    data, ct = await c.fetch_image("/library/metadata/7/thumb")
+    assert (data, ct) == (b"poster", "image/jpeg")
+    assert "X-Plex-Token" not in str(seen[1])
+
+
+async def test_fetch_image_empty_200_returns_empty():
+    c = PlexClient("http://plex:32400", "t")
+    c._http = httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, content=b"")))
+    assert await c.fetch_image("/library/metadata/7/thumb") == (b"", "")
+
+
 # ── init_client ────────────────────────────────────────────────────────────────
 
 def test_init_client_creates_singleton():
