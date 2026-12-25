@@ -13,6 +13,7 @@ from . import database as db
 from . import events
 from . import filter_engine
 from . import importers
+from . import plex_summary
 from .scanner import enqueue_many, enqueue_versions, rating_allowed, scanner_loop
 
 logger = get_logger(__name__)
@@ -258,6 +259,7 @@ def _item_versions_payload(item) -> list[dict]:
 async def library_watcher_loop(get_config_fn, get_client_fn) -> None:
     """Periodically check for new Plex library items/versions and enqueue unscanned ones."""
     first_run = True
+    known_sections: set[str] | None = None
     while True:
         if not first_run:
             await asyncio.sleep(LIBRARY_POLL_INTERVAL_S)
@@ -273,10 +275,13 @@ async def library_watcher_loop(get_config_fn, get_client_fn) -> None:
             excluded = set(json.loads(await db.get_setting("excluded_library_ids", "[]")))
             scan_ratings = set(json.loads(await db.get_setting("scan_ratings", "[]")))
 
+            section_ids = {s.section_id for s in sections}
+            listed: dict[str, tuple[str, str, str]] = {}
             for section in sections:
                 if section.section_id in excluded:
                     continue
                 items = await client.get_library_items(section.section_id)
+                listed.update({i.plex_guid: (i.library_id, i.library_title, i.rating_key) for i in items if i.file_path})
                 # Keep the scans of titles whose guid changed in Plex (matched, rematched, or a
                 # plex:// guid replaced by the IMDb id) instead of queueing the same file again.
                 moved, held = await db.rekey_moved_titles(
@@ -365,6 +370,19 @@ async def library_watcher_loop(get_config_fn, get_client_fn) -> None:
                     await enqueue_versions(to_queue_vids)
                 if to_queue_guids:
                     await enqueue_many(to_queue_guids)
+
+                # Last, so the first pass over a big library never delays queueing its new titles.
+                await plex_summary.reconcile(client, items)
+
+            # A library must be missing twice in a row, so one odd answer from Plex removes nothing.
+            if sections and known_sections is not None:
+                gone = await db.remove_missing_libraries(sorted(section_ids | known_sections), listed)
+                for library_id, count in gone.items():
+                    logger.info("Library %s is gone from Plex: cleared its %d titles", library_id, count)
+                if gone or section_ids != known_sections:
+                    events.publish("titles_changed", library_id="")
+            if sections:
+                known_sections = section_ids
 
         except Exception as exc:
             logger.warning("Library watcher error: %s", exc)

@@ -175,8 +175,17 @@ export default function Browse() {
 
   const librariesRef = useRef(libraries)
   librariesRef.current = libraries
-  const reloadAll = useCallback(() => {
-    for (const lib of librariesRef.current) reloadLibrary(lib.id)
+  // Also re-reads the library list, so a library added to or removed from Plex appears or goes by itself.
+  // An empty answer means Plex could not be reached, so the libraries already shown stay.
+  const reloadAll = useCallback(async () => {
+    const d = await api.get<{ libraries: Library[] }>('/api/libraries').catch(() => null)
+    const libs = d?.libraries?.length ? d.libraries : librariesRef.current
+    if (libs !== librariesRef.current) {
+      const ids = new Set(libs.map(l => l.id))
+      setLibraries(libs)
+      setTitles(prev => prev.filter(t => ids.has(t.library_id)))
+    }
+    for (const lib of libs) reloadLibrary(lib.id)
   }, [reloadLibrary])
 
   useEffect(() => {

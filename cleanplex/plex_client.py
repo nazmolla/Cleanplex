@@ -104,6 +104,7 @@ class MediaItem:
     # Plex part ids of every media version; a direct file request names one of these (#184).
     part_ids: list = field(default_factory=list)
     versions: list[MediaVersion] = field(default_factory=list)
+    summary: str = ""
 
     def __post_init__(self) -> None:
         if not self.versions and self.file_path:
@@ -517,6 +518,8 @@ class PlexClient:
     async def get_library_sections(self) -> list[LibrarySection]:
         try:
             srv = await asyncio.to_thread(self._get_server)
+            # plexapi keeps the list it read first, so a library added in Plex later would never show up.
+            await asyncio.to_thread(srv.library.reload)
             sections = await asyncio.to_thread(srv.library.sections)
             return [
                 LibrarySection(
@@ -660,6 +663,7 @@ class PlexClient:
                 part_ids=part_ids,
                 duration_ms=first.duration_ms if first and first.duration_ms else item_duration,
                 versions=versions,
+                summary=getattr(item, "summary", "") or "",
             )
         except Exception:
             return None
@@ -745,6 +749,32 @@ class PlexClient:
     def _strip_cleanplex_block(self, summary: str) -> str:
         pattern = r"\n*\[\[CLEANPLEX\]\].*?\[\[/CLEANPLEX\]\]\n*"
         return re.sub(pattern, "\n", summary or "", flags=re.S).strip()
+
+    async def write_cleanplex_block(self, rating_key: str, block: str) -> bool:
+        """Put *block* at the end of the item's Plex summary, replacing an older one; False if already there.
+
+        The field keeps the lock state it has. plexapi's editSummary always locks it, which stopped agents
+        from ever updating the plot of a scanned title (#259).
+        """
+        resp = await self._http.get(
+            f"{self.url}/library/metadata/{rating_key}",
+            headers={"Accept": "application/json", "X-Plex-Token": self.token},
+        )
+        resp.raise_for_status()
+        item = resp.json()["MediaContainer"]["Metadata"][0]
+        current = item.get("summary") or ""
+        if block in current:
+            return False
+        locked = any(f.get("name") == "summary" and f.get("locked") for f in item.get("Field") or [])
+        base = self._strip_cleanplex_block(current)
+        resp = await self._http.put(
+            f"{self.url}/library/sections/{item['librarySectionID']}/all",
+            params={"type": {"movie": 1, "episode": 4}[item["type"]], "id": rating_key,
+                    "summary.value": f"{base}\n\n{block}" if base else block, "summary.locked": int(locked)},
+            headers={"X-Plex-Token": self.token},
+        )
+        resp.raise_for_status()
+        return True
 
     # Chunk size for library listings: one request per 500 items keeps each response small.
     _LISTING_CHUNK = 500
