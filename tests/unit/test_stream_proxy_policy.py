@@ -121,7 +121,7 @@ async def _title():
     await db.upsert_scan_job(plex_guid="g", title="T", file_path="/m.mkv", rating_key="7",
                              library_id="l", library_title="L")
     await db.insert_segment("g", "T", 10_000, 20_000, labels="MALE_GENITALIA_EXPOSED", severity="high")
-    await db.insert_segment("g", "T", 40_000, 50_000, labels="FEMALE_BREAST_EXPOSED", severity="medium")
+    await db.insert_segment("g", "T", 40_000, 50_000, labels="ANUS_EXPOSED", severity="medium")
     await db.insert_segment("g", "T", 70_000, 80_000, labels="FEMALE_BREAST_COVERED", severity="low")
     await db.insert_segment("g", "T", 90_000, 91_000, category="language", action="mute", severity="high")
 

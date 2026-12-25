@@ -190,6 +190,11 @@ http {{
         default upgrade;
         ""      "";
     }}
+    # Where a video segment's bytes come from, as answered by the proxy's segment check; Plex if it says nothing.
+    map $cleanplex_seg_from $cleanplex_seg_upstream {{
+        default          cleanplex_plex;
+        cleanplex_proxy  cleanplex_proxy;
+    }}
     upstream cleanplex_plex {{ server {plex_upstream}; keepalive 32; }}
     upstream cleanplex_proxy {{ server 127.0.0.1:{proxy_port}; keepalive 16; }}
 
@@ -219,11 +224,14 @@ http {{
         location ~ ^/video/:/transcode/universal/(decision|start|subtitles) {{ proxy_pass http://cleanplex_proxy; }}
         location ~ ^/video/:/transcode/universal/session/[^/]+/base/index\\.m3u8$ {{ proxy_pass http://cleanplex_proxy; }}
         location ~ ^/:/(timeline|progress) {{ proxy_pass http://cleanplex_proxy; }}
+        location ~ ^/library/streams/\\d+ {{ proxy_pass http://cleanplex_proxy; }}
 
-        # Video segments: bytes from Plex; Python only notes the request (played cuts).
+        # Video segments: bytes from Plex; Python notes the request (played cuts) and says where the
+        # bytes come from: Plex, or itself for the segments after a cut, whose Matroska timestamps it moves.
         location ~ ^/video/:/transcode/universal/session/[^/]+/base/\\d+\\.ts$ {{
             auth_request /_cleanplex/segment;
-            proxy_pass http://cleanplex_plex;
+            auth_request_set $cleanplex_seg_from $upstream_http_x_cleanplex_upstream;
+            proxy_pass http://$cleanplex_seg_upstream;
         }}
         # Original files (direct play, downloads): Python says yes or no, bytes from Plex.
         location ~ ^/library/parts/ {{
