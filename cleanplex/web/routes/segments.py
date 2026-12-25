@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 from ...logger import get_logger
 import cleanplex.plex_client as plex_mod
 from ... import database as db
+from ...importers._common import effective_severity
 from ... import events
 from ... import frame_extractor
 from ... import hayaa_sync
@@ -469,7 +470,7 @@ async def get_segments_batch(data: dict):
             # handled. Imported segments rely on these entirely: their labels are
             # free text from the source file rather than detector class names.
             "category": seg.get("category") or "nudity",
-            "severity": seg.get("severity") or "high",
+            "severity": effective_severity(seg),
             "action": seg.get("action") or "skip",
             "channel": seg.get("channel") or "both",
             "language": seg.get("language") or "",
@@ -537,7 +538,7 @@ async def get_segments_for_title(plex_guid: str, version_id: int | None = None):
             # handled. Imported segments rely on these entirely: their labels are
             # free text from the source file rather than detector class names.
             "category": seg.get("category") or "nudity",
-            "severity": seg.get("severity") or "high",
+            "severity": effective_severity(seg),
             "action": seg.get("action") or "skip",
             "channel": seg.get("channel") or "both",
             "language": seg.get("language") or "",

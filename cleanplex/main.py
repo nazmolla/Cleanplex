@@ -23,6 +23,7 @@ from .segment_files import segment_cleanup_loop
 from .db_backup import db_backup_loop
 from .thumbnail_backfill import thumbnail_backfill_loop
 from .cast_sync import cast_sync_loop
+from .plex_summary import summary_loop
 from .keyframe_index import keyframe_index_loop
 from .frontdoor import frontdoor_cert_loop
 from . import hayaa_sync
@@ -176,6 +177,7 @@ async def _amain() -> None:
             ("session-watcher", session_watcher_loop(get_config, get_client)),
             ("library-watcher", library_watcher_loop(get_config, get_client)),
             ("scanner", scanner_loop(get_config)),
+            ("plex-summary", summary_loop()),
             ("hover-previews", hover_preview_loop(get_config, scanner_idle=_scanner_idle)),
             ("segment-cleanup", segment_cleanup_loop()),
             ("db-backup", db_backup_loop()),

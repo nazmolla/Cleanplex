@@ -119,11 +119,64 @@ NEUTRAL_PROMPTS = [
     "white text on a black background",
 ]
 
+# What people do, for the action labels (action_scenes.py). The wording was picked by looking at the
+# best matches among 3,000 stored frames; "people having sex", for one, matched talk-show banter.
+ACTION_PROMPTS: dict[str, list[str]] = {
+    "SEX": ["a naked couple having sex", "two naked people having sex in bed", "a man thrusting on top of a naked woman"],
+    "SEX_CLOTHED": ["two people having sex while still dressed", "a man in a shirt having sex with a woman against a wall"],
+    "KISSING": ["two people kissing", "a couple kissing on the lips"],
+    "FINGERING": ["a man's hand inside a woman's panties"],
+    # No phrase for a man: "a man masturbating" matched men sitting on a plane or lying on a bed.
+    "MASTURBATION": ["a woman touching herself between her legs"],
+    "BREAST_FONDLING": ["a man fondling a woman's breasts", "hands squeezing a woman's bare breasts"],
+    "FOREPLAY": ["a man on top of a woman in bed kissing her", "a couple caressing each other in bed"],
+    "ORAL_SEX": ["a man performing oral sex on a woman", "a woman giving a man a blowjob"],
+    "UNDRESSING": ["a woman taking off her clothes", "a couple undressing each other", "a person unbuttoning a shirt"],
+    "STRADDLING": ["a naked woman riding a man in bed", "a woman straddling a man in bed"],
+}
+
+GORE_PROMPTS = ["a bloody wound", "a person covered in blood", "a severed limb", "a mutilated corpse", "intestines and gore"]
+GORE_NEUTRAL_PROMPTS = [
+    "a person with a dirty face", "red lighting in a dark room", "raw meat on a table", "a person crying",
+    "a person holding a knife", "a scary monster", "a doctor performing surgery", "red wine or red paint",
+]
+
+# Counter-examples for the acts only: what else looks like two bodies close together.
+ACTION_NEUTRAL_PROMPTS = [
+    "a man and a woman talking",
+    "a woman in a dress",
+    "a group of women talking",
+    "a couple at the beach or pool",
+    "legs and feet of a person walking",
+    "a poster or magazine cover",
+    "a woman posing topless",
+    "a shirtless man alone",
+    "a shirtless man lying in bed alone",
+    "a naked woman standing alone",
+    "a naked person in the shower",
+    "a woman lying in bed alone",
+    "two people hugging",
+    "people dancing",
+    "two people fighting",
+    "a person sleeping in bed",
+    "a person helping an injured person on the floor",
+    "a woman in a bikini",
+    "a woman in underwear",
+    "a close up of a hand",
+    "bare feet",
+    "a woman's cleavage",
+    "a pregnant woman giving birth",
+    "a doctor examining a patient",
+    "a massage",
+    "a cartoon",
+] + [p for p in NEUTRAL_PROMPTS if "kissing" not in p]
+
 _thread_local = threading.local()
 # threading.Lock, not asyncio.Lock: prompt embeddings are built inside the
 # to_thread workers that run score_frame, never on the event loop.
 _embed_lock = threading.Lock()
 _prompt_cache: dict[str, np.ndarray] = {}
+_recent_embeddings: dict[bytes, np.ndarray] = {}
 _download_lock = asyncio.Lock()
 
 
@@ -288,8 +341,7 @@ def score_frame(jpeg_bytes: bytes, enabled_labels: set[str]) -> tuple[float, str
         return 0.0, ""
     try:
         embeddings = _prompt_embeddings(prompts)
-        image = _session("vision_model.onnx").run(["pooler_output"], {"pixel_values": preprocess(jpeg_bytes)})[0]
-        logits = LOGIT_SCALE * (_normalize(image.astype(np.float32))[0] @ embeddings.T)
+        logits = LOGIT_SCALE * (_embed_once(jpeg_bytes) @ embeddings.T)
         probs = np.exp(logits - logits.max())
         probs /= probs.sum()
     except Exception as exc:
@@ -302,6 +354,45 @@ def score_frame(jpeg_bytes: bytes, enabled_labels: set[str]) -> tuple[float, str
     label = max(by_label, key=by_label.get)
     score = float(sum(p for p, hit in zip(probs, positive) if hit))
     return score, label
+
+
+def score_actions(jpeg_bytes: bytes, gore: bool = False) -> dict[str, float]:
+    """Return each act's share (0..1) for one frame, and gore's if asked; {} if it cannot be scored. Blocking."""
+    shares = _shares(jpeg_bytes, ACTION_PROMPTS, ACTION_NEUTRAL_PROMPTS)
+    if gore and shares:
+        # On its own list, so turning gore on never moves the acts' scores.
+        acts = [p for phrases in ACTION_PROMPTS.values() for p in phrases]
+        shares |= _shares(jpeg_bytes, {"GORE": GORE_PROMPTS}, acts + ACTION_NEUTRAL_PROMPTS + GORE_NEUTRAL_PROMPTS)
+    return shares
+
+
+def _shares(jpeg_bytes: bytes, groups: dict[str, list[str]], neutral: list[str]) -> dict[str, float]:
+    prompts = [p for phrases in groups.values() for p in phrases] + neutral
+    try:
+        logits = LOGIT_SCALE * (_embed_once(jpeg_bytes) @ _prompt_embeddings(prompts).T)
+        probs = np.exp(logits - logits.max())
+        probs /= probs.sum()
+    except Exception as exc:
+        logger.debug("SigLIP action scoring error: %s", exc)
+        return {}
+    shares, i = {}, 0
+    for label, phrases in groups.items():
+        shares[label] = float(probs[i:i + len(phrases)].sum())
+        i += len(phrases)
+    return shares
+
+
+def _embed_once(jpeg_bytes: bytes) -> np.ndarray:
+    """embed_frame, remembering the last few frames: body parts and acts are scored from one run."""
+    with _embed_lock:
+        known = _recent_embeddings.get(jpeg_bytes)
+    if known is None:
+        known = embed_frame(jpeg_bytes)
+        with _embed_lock:
+            _recent_embeddings[jpeg_bytes] = known
+            while len(_recent_embeddings) > 8:
+                _recent_embeddings.pop(next(iter(_recent_embeddings)))
+    return known
 
 
 def embed_frame(jpeg_bytes: bytes) -> np.ndarray:

@@ -282,3 +282,27 @@ async def test_get_active_sessions_reads_a_real_plexapi_session_with_its_audio_l
     assert len(sessions) == 1
     assert sessions[0].user == "Viewer" and sessions[0].audio_language == "eng"
     assert sessions[0].client_title == "Chrome" and sessions[0].position_ms == 49000
+
+
+async def test_a_library_added_in_plex_later_shows_up_without_a_restart():
+    """plexapi caches the section list on the server object; DD (2026-12-23) stayed invisible until a reconnect."""
+    from xml.etree import ElementTree
+
+    from plexapi.library import Library
+
+    titles = ["Movies"]
+
+    def query(key, *args, **kwargs):
+        if key.startswith("/library/sections"):
+            rows = "".join(f'<Directory key="{i}" type="movie" title="{t}"/>' for i, t in enumerate(titles, 1))
+            return ElementTree.fromstring(f"<MediaContainer>{rows}</MediaContainer>")
+        return ElementTree.fromstring('<MediaContainer identifier="x"><Directory key="sections"/></MediaContainer>')
+
+    srv = MagicMock()
+    srv.query.side_effect = query
+    srv.library = Library(srv, query("/library"))
+    c = _make_client()
+    with patch.object(c, "_get_server", return_value=srv):
+        assert [s.title for s in await c.get_library_sections()] == ["Movies"]
+        titles.append("DD")
+        assert [s.title for s in await c.get_library_sections()] == ["Movies", "DD"]

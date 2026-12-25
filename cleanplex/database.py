@@ -12,7 +12,8 @@ from typing import Any
 
 import aiosqlite
 
-from .importers._common import CATEGORIES, severity_for_labels
+from .importers import _common
+from .importers._common import ALL_SEVERITIES, CATEGORIES, DETECTOR_LABELS, severity_for_labels
 from .logger import get_logger
 
 logger = get_logger(__name__)
@@ -904,6 +905,11 @@ async def init_db() -> None:
             await conn.execute("UPDATE user_category_prefs SET level = 4 WHERE level = 3")
             await conn.execute("INSERT INTO settings(key, value) VALUES('severity_tiers_v2', '1')")
 
+        await conn.execute(
+            "CREATE TABLE IF NOT EXISTS label_levels (label TEXT PRIMARY KEY, severity TEXT NOT NULL)"
+        )
+        await _load_label_levels(conn)
+
         for key, value in DEFAULT_SETTINGS.items():
             await conn.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)",
@@ -922,6 +928,35 @@ async def get_all_settings() -> dict[str, str]:
     async with get_connection() as conn:
         rows = await conn.execute_fetchall("SELECT key, value FROM settings")
         return {row["key"]: row["value"] for row in rows}
+
+
+async def _load_label_levels(conn) -> None:
+    rows = await conn.execute_fetchall("SELECT label, severity FROM label_levels")
+    _common.LABEL_LEVEL_OVERRIDES.clear()
+    _common.LABEL_LEVEL_OVERRIDES.update({r["label"]: r["severity"] for r in rows if r["severity"] in ALL_SEVERITIES})
+
+
+async def get_label_levels() -> dict[str, str]:
+    """Every detector label with the level it has now (override or built-in default)."""
+    return {label: _common.label_level(label) for label in DETECTOR_LABELS}
+
+
+async def set_label_level(label: str, severity: str | None) -> None:
+    """Give *label* the owner's own level, or back to the default with None. Scenes are not touched:
+    their level is derived from their labels whenever a decision is made."""
+    if label not in DETECTOR_LABELS:
+        raise ValueError(f"unknown label {label!r}")
+    if severity is not None and severity not in ALL_SEVERITIES:
+        raise ValueError(f"unknown level {severity!r}")
+    async with get_connection() as conn:
+        if severity is None:
+            await conn.execute("DELETE FROM label_levels WHERE label=?", (label,))
+        else:
+            await conn.execute(
+                "INSERT INTO label_levels(label, severity) VALUES(?, ?) "
+                "ON CONFLICT(label) DO UPDATE SET severity=excluded.severity", (label, severity))
+        await conn.commit()
+        await _load_label_levels(conn)
 
 
 async def get_setting(key: str, default: str = "") -> str:
@@ -1464,6 +1499,52 @@ async def get_segments_for_session(
         return []
 
 
+async def get_summary_stats_many(plex_guids: list[str]) -> dict[str, dict]:
+    """What the Plex summary describes, per known title:
+
+    {"job": {status, finished_at, duration_ms, rating_key},
+     "segments": active rows (start_ms, end_ms, labels, severity, source) by start,
+     "false_positives": count marked, "relabeled": count of corrections kept}.
+    """
+    out: dict[str, dict] = {}
+    async with get_connection() as conn:
+        for i in range(0, len(plex_guids), 500):
+            chunk = plex_guids[i:i + 500]
+            marks = _in(chunk)
+            for r in await conn.execute_fetchall(
+                f"""SELECT j.plex_guid, j.status, j.rating_key,
+                           COALESCE(NULLIF(j.finished_at, ''), MAX(v.finished_at)) AS finished_at,
+                           CASE WHEN COALESCE(j.duration_ms, 0) > 0 THEN j.duration_ms
+                                ELSE COALESCE(MAX(v.duration_ms), 0) END AS duration_ms
+                    FROM scan_jobs j LEFT JOIN title_versions v ON v.plex_guid = j.plex_guid
+                    WHERE j.plex_guid IN ({marks}) GROUP BY j.plex_guid""", chunk,
+            ):
+                out[r["plex_guid"]] = {"job": dict(r), "segments": [], "false_positives": 0, "relabeled": 0}
+            for r in await conn.execute_fetchall(
+                "SELECT plex_guid, start_ms, end_ms, labels, severity, source, COALESCE(false_positive, 0) AS fp "
+                f"FROM segments WHERE plex_guid IN ({marks}) ORDER BY start_ms", chunk,
+            ):
+                title = out.get(r["plex_guid"])
+                if title is None:
+                    continue
+                if r["fp"]:
+                    title["false_positives"] += 1
+                else:
+                    title["segments"].append(dict(r))
+            for r in await conn.execute_fetchall(
+                "SELECT plex_guid, COUNT(*) AS n FROM segment_feedback "
+                f"WHERE verdict='relabeled' AND plex_guid IN ({marks}) GROUP BY plex_guid", chunk,
+            ):
+                if r["plex_guid"] in out:
+                    out[r["plex_guid"]]["relabeled"] = r["n"]
+    return out
+
+
+async def get_summary_stats(plex_guid: str) -> dict | None:
+    """get_summary_stats_many for one title; None for an unknown one."""
+    return (await get_summary_stats_many([plex_guid])).get(plex_guid)
+
+
 async def count_segments_for_guid(plex_guid: str) -> int:
     """Return segment count for a title using SELECT COUNT — avoids loading full rows."""
     async with get_connection() as conn:
@@ -1677,14 +1758,53 @@ async def remove_titles_not_in(library_id: str, keep_guids: list[str]) -> int:
     """
     if not keep_guids:
         return 0
+    return await _remove_titles(f"library_id=? AND plex_guid NOT IN ({_in(keep_guids)})", [library_id, *keep_guids])
+
+
+async def remove_missing_libraries(section_ids: list[str], listed: dict[str, tuple[str, str, str]]) -> dict[str, int]:
+    """Drop the titles of libraries that are gone from Plex; return {library_id: titles removed or moved}.
+
+    *section_ids* is every library Plex has now; an empty list removes nothing, so a failed Plex
+    answer cannot wipe the database. *listed* maps the guids seen in the current libraries to
+    (library_id, library_title, rating_key): such a title only changed library and keeps its scan.
+    The rest is archived like any removed title. A title being scanned waits for the next pass.
+    """
+    if not section_ids:
+        return {}
+    marks = _in(section_ids)
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            f"SELECT plex_guid, library_id FROM scan_jobs WHERE COALESCE(library_id, '') != '' "
+            f"AND library_id NOT IN ({marks})", list(section_ids),
+        )
+        if not rows:
+            return {}
+        await conn.executemany(
+            "UPDATE scan_jobs SET library_id=?, library_title=?, rating_key=? WHERE plex_guid=?",
+            [(*listed[r["plex_guid"]], r["plex_guid"]) for r in rows if r["plex_guid"] in listed],
+        )
+        await conn.execute(f"DELETE FROM plex_title_cache WHERE library_id NOT IN ({marks})", list(section_ids))
+        await conn.commit()
+    gone: dict[str, int] = {}
+    for r in rows:
+        gone[r["library_id"]] = gone.get(r["library_id"], 0) + 1
+    await _remove_titles(
+        f"COALESCE(library_id, '') != '' AND library_id NOT IN ({marks}) AND status != 'scanning' "
+        "AND NOT EXISTS (SELECT 1 FROM title_versions v WHERE v.plex_guid = scan_jobs.plex_guid AND v.status = 'scanning')",
+        list(section_ids),
+    )
+    return gone
+
+
+async def _remove_titles(where: str, params: list) -> int:
+    """Archive and delete the scan_jobs matching *where*; return how many titles went."""
     async with get_connection() as conn:
         jobs = await conn.execute_fetchall(
             f"SELECT plex_guid, title, rating_key, file_path, part_files, COALESCE(duration_ms, 0) AS duration_ms, "
             f"status, COALESCE(scan_version, 0) AS scan_version, finished_at, "
             f"COALESCE(content_key, '') AS content_key, COALESCE(content_size, 0) AS content_size, "
-            f"COALESCE(content_mtime, 0) AS content_mtime FROM scan_jobs "
-            f"WHERE library_id=? AND plex_guid NOT IN ({_in(keep_guids)})",
-            [library_id, *keep_guids],
+            f"COALESCE(content_mtime, 0) AS content_mtime FROM scan_jobs WHERE {where}",
+            params,
         )
         if not jobs:
             return 0
@@ -2046,6 +2166,31 @@ async def insert_segment(
         return segment_id
 
 
+async def add_labels_to_overlapping(version_id: int, start_ms: int, end_ms: int, labels: list[str]) -> int:
+    """Add *labels* to the version's active detector scenes that overlap this stretch; returns how many.
+
+    The scenes keep their body parts, so an act on top of a bare one is judged as nude sex. Together
+    they are widened to cover the whole stretch.
+    """
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT id, start_ms, end_ms, labels, severity FROM segments WHERE version_id=? AND false_positive=0 "
+            "AND source IN ('scanner','siglip') AND start_ms < ? AND end_ms > ? ORDER BY start_ms",
+            (version_id, end_ms, start_ms),
+        )
+        for i, row in enumerate(rows):
+            merged = ",".join(dict.fromkeys([lbl for lbl in (row["labels"] or "").split(",") if lbl] + labels))
+            await conn.execute(
+                "UPDATE segments SET labels=?, severity=?, start_ms=?, end_ms=? WHERE id=?",
+                (merged, severity_for_labels(merged, row["severity"]),
+                 min(row["start_ms"], start_ms) if i == 0 else row["start_ms"],
+                 max(row["end_ms"], end_ms) if i == len(rows) - 1 else max(row["end_ms"], rows[i + 1]["start_ms"]),
+                 row["id"]),
+            )
+        await conn.commit()
+        return len(rows)
+
+
 async def insert_segments_bulk(
     plex_guid: str,
     title: str,
@@ -2239,7 +2384,8 @@ async def get_active_segments_for_rating_key(rating_key: str) -> list[dict]:
     """
     async with get_connection() as conn:
         rows = await conn.execute_fetchall(
-            "SELECT s.id, s.plex_guid, j.title, s.start_ms, s.end_ms, s.category, s.severity, s.action "
+            "SELECT s.id, s.plex_guid, j.title, s.start_ms, s.end_ms, s.category, s.severity, s.action, "
+            "s.labels, s.source "
             "FROM segments s JOIN scan_jobs j ON j.plex_guid = s.plex_guid "
             f"WHERE j.rating_key = ? AND {_ACTIVE_S} ORDER BY s.start_ms",
             (rating_key,),

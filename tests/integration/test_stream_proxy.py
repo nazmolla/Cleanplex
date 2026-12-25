@@ -440,6 +440,33 @@ async def test_subtitles_of_an_edited_session_are_retimed(plex):
     assert "00:00:10,000 --> 00:00:11,000" in resp.text
 
 
+async def test_a_subtitle_file_loaded_by_the_player_itself_is_retimed(plex):
+    # Newer Apple TV players fetch /library/streams/<id> instead of the session's subtitles (#266).
+    srt = "1\n00:00:20,000 --> 00:00:21,000\nAfter the cut\n"
+
+    def answer(request):
+        if request.url.path.startswith("/library/streams/"):
+            return httpx.Response(200, text=srt)
+        if request.method == "GET" and request.url.path.startswith("/library/metadata/"):
+            return httpx.Response(200, text='<Stream id="77" key="/library/streams/77" streamType="3"/>')
+        return plex(request)
+
+    app = await _proxy_with(answer)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as client:
+            await _start(client, **{"X-Plex-Client-Identifier": "tv", "X-Plex-Token": "mine"})
+            # What the Apple TV really sends: its token and no client id.
+            by_token = await client.get("/library/streams/77", params={"X-Plex-Token": "mine"})
+            other_user = await client.get("/library/streams/77", params={"X-Plex-Token": "theirs"})
+            client.headers["X-Plex-Client-Identifier"] = "tv"
+            mine = await client.get("/library/streams/77")
+            other_title = await client.get("/library/streams/78")
+            other_client = await client.get("/library/streams/77", headers={"X-Plex-Client-Identifier": "phone"})
+    assert "00:00:10,000 --> 00:00:11,000" in mine.text
+    assert by_token.text == mine.text and other_user.text == srt
+    assert other_title.text == srt and other_client.text == srt
+
+
 async def test_an_edit_survives_a_restart_through_the_store(plex):
     store = MemoryStore()
     first = await _proxy_with(plex, session_store=store)
@@ -495,3 +522,4 @@ async def test_preview_thumbnails_are_not_refused(plex):
             preview = await client.get("/_proxy/authorize", headers={"X-Original-URI": "/library/parts/7/indexes/sd"})
             original = await client.get("/_proxy/authorize", headers={"X-Original-URI": "/library/parts/7/1/file.mkv"})
     assert (preview.status_code, original.status_code) == (204, 403)
+

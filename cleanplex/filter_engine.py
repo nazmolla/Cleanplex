@@ -6,7 +6,7 @@ import time
 
 from .logger import get_logger
 from . import database as db
-from .importers._common import MAX_LEVEL, SEVERITY_RANK
+from .importers._common import MAX_LEVEL, SEVERITY_RANK, effective_severity
 from . import events
 from .plex_client import ActiveSession, PlexClient
 
@@ -90,7 +90,7 @@ def _is_filtered(segment: dict, prefs: dict[str, dict]) -> bool:
     # A category the viewer never set filters at full strictness: enabling the
     # filter means everything is on, and loosening a category is an explicit act.
     level = pref["level"] if pref else DEFAULT_CATEGORY_LEVEL
-    rank = _SEVERITY_RANK.get(segment.get("severity") or "high", _SEVERITY_RANK["high"])
+    rank = _SEVERITY_RANK.get(effective_severity(segment), _SEVERITY_RANK["high"])
     return (level + rank) > MAX_LEVEL
 
 

@@ -24,9 +24,8 @@ SEVERITIES = ("low", "medium", "high")
 # tier, "minimal", for incidental body parts (#230).
 ALL_SEVERITIES = ("minimal", "low", "medium", "high")
 
-# NudeNet's label vocabulary: the labels a scanner segment can carry, and what a user
-# may relabel one to.
-DETECTOR_LABELS = (
+# NudeNet's label vocabulary.
+BODY_LABELS = (
     "FEMALE_GENITALIA_EXPOSED",
     "FEMALE_BREAST_EXPOSED",
     "MALE_GENITALIA_EXPOSED",
@@ -48,6 +47,34 @@ DETECTOR_LABELS = (
     "FACE_MALE",
 )
 
+# What people do in a scene. Whether they are nude is not part of these: a scene carries the act and
+# the body parts seen as separate labels (see severity_for_labels).
+ACTION_LABELS = (
+    "SEX",
+    "SEX_CLOTHED",
+    "KISSING",
+    "FINGERING",
+    "MASTURBATION",
+    "BREAST_FONDLING",
+    "FOREPLAY",
+    "ORAL_SEX",
+    "UNDRESSING",
+    "STRADDLING",
+    "SEX_SCENE",  # sexual, but no more specific act fits
+)
+
+# The labels a detector segment can carry, and what a user may relabel one to.
+# Gore is looked for only when it is enabled in scan_labels, which it is not by default.
+GORE = "GORE"
+DETECTOR_LABELS = BODY_LABELS + ACTION_LABELS + (GORE,)
+
+# A sexual act with one of these parts bare is nude sex, always the highest level.
+_SEX_ACTS = frozenset(ACTION_LABELS) - {"KISSING", "UNDRESSING"}
+_BARE_PARTS = frozenset({
+    "FEMALE_GENITALIA_EXPOSED", "MALE_GENITALIA_EXPOSED", "FEMALE_BREAST_EXPOSED",
+    "BUTTOCKS_EXPOSED", "ANUS_EXPOSED",
+})
+
 # Severity of a detected label, which sets what each viewer level skips: a segment fires
 # when level + rank > 4 (SEVERITY_RANK), so level 4 skips everything, 3 low and up, 2
 # medium and up, 1 only high, 0 nothing (#126, #230). Labels not listed are minimal
@@ -61,21 +88,49 @@ LABEL_SEVERITY = {
     "BELLY_EXPOSED": "medium",
     "FEMALE_GENITALIA_COVERED": "low",
     "FEMALE_BREAST_COVERED": "low",
+    # One below nude sex for now; the owner sets them from samples later.
+    **dict.fromkeys(ACTION_LABELS, "medium"),
+    GORE: "medium",
 }
 SEVERITY_RANK = {"minimal": 1, "low": 2, "medium": 3, "high": 4}
 MAX_LEVEL = 4
 _SEVERITY_ORDER = SEVERITY_RANK
 
 
-def severity_for_labels(labels: str, default: str = "high") -> str:
-    """Return the highest severity among comma-separated *labels*; *default* if none.
+# The owner's own levels for labels, over LABEL_SEVERITY: the label_levels table, loaded by
+# database.init_db and kept current by database.set_label_level. A scene stores only its labels;
+# its level is looked up here every time, so changing a label's level never rewrites scenes.
+LABEL_LEVEL_OVERRIDES: dict[str, str] = {}
 
-    Used for scanner output only: imported segments keep the severity their author set.
+# Segments a detector made: their level comes from their labels. Imported segments (skip files,
+# pastes) and subtitle segments keep the severity their author set.
+DETECTOR_SOURCES = ("scanner", "siglip", "hayaa")
+
+
+def label_level(label: str) -> str:
+    """The level of one detector label: the owner's override, else the built-in default."""
+    return LABEL_LEVEL_OVERRIDES.get(label) or LABEL_SEVERITY.get(label, "minimal")
+
+
+def severity_for_labels(labels: str, default: str = "high") -> str:
+    """Return the highest level among comma-separated *labels*; *default* if none.
+
+    A sexual act together with a bare body part is nude sex: high, whatever each is alone.
     """
     found = [lbl.strip() for lbl in (labels or "").split(",") if lbl.strip()]
     if not found:
         return default
-    return max((LABEL_SEVERITY.get(lbl, "minimal") for lbl in found), key=_SEVERITY_ORDER.__getitem__)
+    if _SEX_ACTS.intersection(found) and _BARE_PARTS.intersection(found):
+        return "high"
+    return max((label_level(lbl) for lbl in found), key=_SEVERITY_ORDER.__getitem__)
+
+
+def effective_severity(segment: dict) -> str:
+    """The level a segment is judged at now: from its labels when a detector made it."""
+    stored = segment.get("severity") or "high"
+    if segment.get("source") in DETECTOR_SOURCES and segment.get("labels"):
+        return severity_for_labels(segment["labels"], stored)
+    return stored
 ACTIONS = ("skip", "mute", "blank", "blur", "fast")
 CHANNELS = ("both", "video", "audio")
 

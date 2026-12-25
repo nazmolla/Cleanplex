@@ -79,6 +79,7 @@ def test_preprocess_pads_wide_frames_to_a_square():
 
 def _fake_model(monkeypatch, owners, image, positive=None):
     """Four prompts with one-hot embeddings; `image` picks which ones the frame matches."""
+    monkeypatch.setattr(sd, "_recent_embeddings", {})  # another test may have used the same frame
     positive = positive if positive is not None else [bool(o) for o in owners]
     monkeypatch.setattr(sd, "build_prompts", lambda labels: (["p0", "p1", "p2", "p3"], owners, positive))
     monkeypatch.setattr(sd, "_prompt_embeddings", lambda prompts: np.eye(4, dtype=np.float32))
