@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from . import database as db
-from . import events, hover_previews, plex_summary, scanner
+from . import events, hover_previews, scanner
 from .config import Config
 from .frame_extractor import extract_frames_window, get_duration_ms
 from .importers._common import severity_for_labels
@@ -155,7 +155,6 @@ async def refine_segment(
     if bounds_changed:
         hover_previews.hover_path(seg["id"]).unlink(missing_ok=True)
     events.publish("segments_changed", guid=seg["plex_guid"])
-    plex_summary.refresh_soon(seg["plex_guid"])
     return "refined"
 
 

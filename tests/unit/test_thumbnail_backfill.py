@@ -32,7 +32,6 @@ def cfg():
 def isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(scanner, "THUMBNAILS_DIR", tmp_path / "thumbs")
     monkeypatch.setattr(hover_previews, "HOVER_DIR", tmp_path / "hover")
-    monkeypatch.setattr(thumbnail_backfill.plex_summary, "refresh_soon", lambda guid: None)
 
 
 async def _segment(tmp_path, *, start=10_000, end=15_000, conf=0.75, source="scanner", labels="BUTTOCKS_EXPOSED",

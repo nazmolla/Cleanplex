@@ -55,6 +55,5 @@ def make_mock_plex_client(
     mock.get_episode_show_art = AsyncMock(return_value=show_art)
     mock.thumb_url = MagicMock(side_effect=lambda p: f"http://plex{p}" if p else "")
     mock.fetch_image = AsyncMock(return_value=(b"imgdata", "image/jpeg"))
-    mock.update_cleanplex_summary = AsyncMock(return_value=True)
     mock.test_connection = AsyncMock(return_value=(connection_ok, "My Plex"))
     return mock

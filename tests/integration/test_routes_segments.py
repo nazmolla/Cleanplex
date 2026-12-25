@@ -45,22 +45,19 @@ async def test_get_segments_for_title_has_thumbnail_url_when_path_set(http_clien
 
 async def test_delete_segment_returns_ok(http_client):
     seg_id = await db.insert_segment("guid-del", "M", start_ms=0, end_ms=1000)
-    with patch("cleanplex.web.routes.segments._refresh_cleanplex_summary_for_guid"):
-        resp = await http_client.delete(f"/api/segments/{seg_id}")
+    resp = await http_client.delete(f"/api/segments/{seg_id}")
     assert resp.status_code == 200
     assert resp.json()["ok"] is True
 
 
 async def test_delete_segment_returns_404_for_missing(http_client):
-    with patch("cleanplex.web.routes.segments._refresh_cleanplex_summary_for_guid"):
-        resp = await http_client.delete("/api/segments/99999")
+    resp = await http_client.delete("/api/segments/99999")
     assert resp.status_code == 404
 
 
 async def test_delete_segment_actually_removes_row(http_client):
     seg_id = await db.insert_segment("guid-del2", "M", start_ms=0, end_ms=1000)
-    with patch("cleanplex.web.routes.segments._refresh_cleanplex_summary_for_guid"):
-        await http_client.delete(f"/api/segments/{seg_id}")
+    await http_client.delete(f"/api/segments/{seg_id}")
     assert await db.get_segment_by_id(seg_id) is None
 
 
@@ -69,16 +66,14 @@ async def test_delete_segment_actually_removes_row(http_client):
 async def test_delete_all_segments_for_title(http_client):
     await db.insert_segment("guid-bulk", "M", start_ms=0, end_ms=1000)
     await db.insert_segment("guid-bulk", "M", start_ms=2000, end_ms=3000)
-    with patch("cleanplex.web.routes.segments._refresh_cleanplex_summary_for_guid"):
-        resp = await http_client.delete("/api/titles/guid-bulk/segments")
+    resp = await http_client.delete("/api/titles/guid-bulk/segments")
     assert resp.status_code == 200
     assert resp.json()["deleted"] == 2
     assert await db.get_segments_for_guid("guid-bulk") == []
 
 
 async def test_delete_all_segments_returns_zero_when_none(http_client):
-    with patch("cleanplex.web.routes.segments._refresh_cleanplex_summary_for_guid"):
-        resp = await http_client.delete("/api/titles/nonexistent/segments")
+    resp = await http_client.delete("/api/titles/nonexistent/segments")
     assert resp.status_code == 200
     assert resp.json()["deleted"] == 0
 
@@ -457,8 +452,7 @@ async def test_deleting_a_segment_through_the_api_removes_its_thumbnail(http_cli
     sid = await db.insert_segment("g", "T", 0, 1000, thumbnail_path=str(thumb))
     hover_previews.hover_path(sid).write_bytes(b"clip")
 
-    with patch("cleanplex.web.routes.segments._refresh_cleanplex_summary_for_guid"):
-        resp = await http_client.delete(f"/api/segments/{sid}")
+    resp = await http_client.delete(f"/api/segments/{sid}")
 
     assert resp.status_code == 200
     assert not thumb.exists() and not hover_previews.hover_path(sid).exists()
@@ -474,8 +468,7 @@ async def test_deleting_all_of_a_titles_segments_removes_their_thumbnails(http_c
         thumbs.append(t)
         await db.insert_segment("g", "T", start, start + 1000, thumbnail_path=str(t))
 
-    with patch("cleanplex.web.routes.segments._refresh_cleanplex_summary_for_guid"):
-        resp = await http_client.delete("/api/titles/g/segments")
+    resp = await http_client.delete("/api/titles/g/segments")
 
     assert resp.json()["deleted"] == 2
     assert not any(t.exists() for t in thumbs)

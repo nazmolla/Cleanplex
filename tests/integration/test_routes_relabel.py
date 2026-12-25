@@ -23,7 +23,6 @@ async def _seg(tmp_path, source="siglip"):
 @pytest.fixture(autouse=True)
 def feedback_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(segments_routes, "FEEDBACK_DIR", tmp_path / "feedback")
-    monkeypatch.setattr(segments_routes, "_refresh_cleanplex_summary_for_guid", lambda guid: None)
 
 
 async def test_relabel_returns_new_labels_and_severity_and_keeps_the_frame(http_client, tmp_path):

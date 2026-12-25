@@ -19,7 +19,6 @@ from ... import events
 from ... import frame_extractor
 from ... import hayaa_sync
 from ... import hover_previews
-from ... import plex_summary
 from ... import scanner as scan_mod
 from ... import segment_files
 from ...importers._common import DETECTOR_LABELS
@@ -51,11 +50,6 @@ _POSTER_DISK_TTL = 7 * 24 * 3600.0  # 7 days
 def _invalidate_scan_labels_cache() -> None:
     global _scan_labels_cache
     _scan_labels_cache = None
-
-
-def _refresh_cleanplex_summary_for_guid(plex_guid: str) -> None:
-    """Schedule a debounced refresh of the title's Cleanplex block in its Plex summary."""
-    plex_summary.refresh_soon(plex_guid)
 
 
 def _plex_image_proxy_url(path: str) -> str:
@@ -777,7 +771,6 @@ async def set_segment_false_positive(segment_id: int, body: FalsePositiveUpdate)
         await hayaa_sync.on_false_positive_cleared(seg)
         for frame in await db.unmark_segment_false_positive(segment_id):
             Path(frame).unlink(missing_ok=True)
-    _refresh_cleanplex_summary_for_guid(seg["plex_guid"])
     events.publish("segments_changed", guid=seg["plex_guid"])
     return {"ok": True, "segment_id": segment_id, "false_positive": body.false_positive}
 
@@ -821,7 +814,6 @@ async def set_segment_labels(segment_id: int, body: LabelsUpdate):
     # Frames the database did not keep (an edit of an existing correction, or an undo).
     for frame in result["frames"]:
         Path(frame).unlink(missing_ok=True)
-    _refresh_cleanplex_summary_for_guid(seg["plex_guid"])
     events.publish("segments_changed", guid=seg["plex_guid"])
     return {"ok": True, "segment_id": segment_id, "labels": result["labels"], "severity": result["severity"]}
 
@@ -837,7 +829,6 @@ async def delete_segment(segment_id: int):
     if not deleted:
         raise HTTPException(status_code=404, detail="Segment not found")
 
-    _refresh_cleanplex_summary_for_guid(seg["plex_guid"])
     events.publish("segments_changed", guid=seg["plex_guid"])
 
     return {"ok": True}
@@ -854,7 +845,6 @@ async def delete_all_segments_for_title(plex_guid: str, version_id: int | None =
         for seg in await db.get_segments_for_guid(plex_guid, include_false_positives=True):
             await hayaa_sync.on_segment_deleted(seg)
         deleted = await segment_files.delete_segments_for_guid(plex_guid)
-    _refresh_cleanplex_summary_for_guid(plex_guid)
     events.publish("segments_changed", guid=plex_guid)
     return {"ok": True, "deleted": deleted}
 
