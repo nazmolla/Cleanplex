@@ -23,6 +23,7 @@ from . import events, segment_files, siglip_detector, verifier
 from .segment_refine import REFINE_MAX_FRAMES, dense_hits  # noqa: F401 (REFINE_MAX_FRAMES is re-exported)
 from .logger import get_logger
 from . import database as db
+from .action_scenes import ActionTracker, Scene
 from .importers._common import severity_for_labels
 from . import ort_runtime
 
@@ -966,6 +967,24 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
         refine_step_ms = max(0, int(getattr(config, "refine_step_ms", 500)))
 
         _judge = make_judge(config, nudenet_model, nudenet_model_path, siglip_on, credits_start_ms)
+        actions = ActionTracker(enabled_labels if siglip_on else set(), step_ms)
+        action_scenes: list[Scene] = []
+
+        async def _store_action_scene(scene: Scene) -> int:
+            """Add the act to the body-part scenes it overlaps, or store it as a scene of its own."""
+            if vid is not None and scene.labels != ["GORE"] and await db.add_labels_to_overlapping(vid, scene.start_ms, scene.end_ms, scene.labels):
+                return 0
+            safe_guid = re.sub(r"[^\w\-]", "_", plex_guid)
+            thumb = THUMBNAILS_DIR / f"{safe_guid}_v{vid or 0}_act_{scene.start_ms}.jpg"
+            thumb.write_bytes(scene.best_jpeg)
+            labels = ",".join(scene.labels)
+            await db.insert_segment(
+                plex_guid=plex_guid, title=title, start_ms=scene.start_ms, end_ms=scene.end_ms,
+                confidence=scene.score, thumbnail_path=str(thumb), labels=labels, category="violence" if labels == "GORE" else "sex",
+                severity=severity_for_labels(labels), source="siglip", detector=siglip_detector.DETECTOR_ID,
+                thumbnail_ms=scene.best_ms, version_id=vid,
+            )
+            return 1
 
         async def _refine_cluster(source: str) -> str:
             """Re-sample the open cluster's window densely; keep its peak frame and widen its bounds.
@@ -1159,6 +1178,10 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
                             pause_scanner()
                         return
 
+                    if jpeg and actions and not (credits_start_ms is not None and offset_ms >= credits_start_ms):
+                        shares = await _infer(siglip_detector.score_actions, jpeg, "GORE" in actions.enabled)
+                        action_scenes += actions.feed(offset_ms, shares, jpeg)
+
                     if jpeg:
                         is_nude, siglip_hit, score, detected_labels = await _judge(jpeg, offset_ms)
                         siglip_run = siglip_run + 1 if siglip_hit else 0
@@ -1200,7 +1223,14 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
             # Flush any open cluster before the next part starts; the time gap
             # between parts would prevent natural flushing via the gap_ms check.
             await _flush_cluster()
+            action_scenes += actions.finish()
             part_time_offset_ms += part_duration_ms
+
+        # After the body-part scenes are all stored, so an act can be joined to them.
+        for scene in action_scenes:
+            segments_inserted += await _store_action_scene(scene)
+        if action_scenes:
+            events.publish("segments_changed", guid=plex_guid)
 
         await db.update_scan_job_status(plex_guid, "done", progress=1.0, scan_version=SCAN_VERSION, version_id=vid)
         if len(all_parts) == 1:

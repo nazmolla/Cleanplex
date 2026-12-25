@@ -215,6 +215,26 @@ async def get_detector_labels():
     return {"labels": DETECTOR_LABELS}
 
 
+class LabelLevelPayload(BaseModel):
+    severity: Literal["minimal", "low", "medium", "high"] | None = None  # None: back to the default
+
+
+@router.get("/label-levels")
+async def get_label_levels():
+    """Each detector label's level. Scenes keep only labels; their level is looked up here."""
+    return {"levels": await db.get_label_levels()}
+
+
+@router.put("/label-levels/{label}")
+async def put_label_level(label: str, payload: LabelLevelPayload):
+    from fastapi import HTTPException
+    try:
+        await db.set_label_level(label, payload.severity)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"levels": await db.get_label_levels()}
+
+
 @router.post("/validate-model-path")
 async def validate_model_path(payload: ValidateModelPathPayload):
     model_name = (payload.nudenet_model or "320n").strip().lower()

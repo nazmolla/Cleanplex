@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..importers._common import ALL_SEVERITIES, CATEGORIES, DETECTOR_LABELS
+from ..importers._common import ALL_SEVERITIES, BODY_LABELS, CATEGORIES
 
 # Segment sources that are this instance's own detections. Imported skip files never leave the
 # instance (§5.4), and pulled segments ('hayaa') are not ours to assert.
@@ -38,7 +38,8 @@ DISAGREE_SWITCH = 0.10
 DISAGREE_MIN_SAMPLES = 20
 AUTO_CHECK_S = 300
 
-KNOWN_LABELS = set(DETECTOR_LABELS)
+# Body parts only: the action labels are local until Hayaa knows them.
+KNOWN_LABELS = set(BODY_LABELS)
 
 
 class PullPending(Exception):
