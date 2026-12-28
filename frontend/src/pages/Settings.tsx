@@ -44,6 +44,13 @@ interface Settings {
   verifier_loss_pct: string
   label_thresholds: string
   siglip_label_thresholds: string
+  scanner_engine: string
+  gen4_enter_threshold: string
+  gen4_hold_threshold: string
+  gen4_same_tier_gap_s: string
+  gen4_dip_absorb_s: string
+  gen4_label_thresholds: string
+  label_severities: string
   hw_decode: string
   hover_previews_enabled: string
   hover_when_idle: string
@@ -101,6 +108,13 @@ const DEFAULT: Settings = {
   verifier_loss_pct: '5',
   label_thresholds: '{"MALE_GENITALIA_EXPOSED":0.8,"FEMALE_GENITALIA_EXPOSED":0.3,"FEMALE_BREAST_EXPOSED":0.5,"FEMALE_GENITALIA_COVERED":0.5,"FEET_EXPOSED":0.5,"BUTTOCKS_EXPOSED":0.5}',
   siglip_label_thresholds: '{"MALE_GENITALIA_EXPOSED":0.85,"FEMALE_GENITALIA_EXPOSED":0.45,"BUTTOCKS_EXPOSED":0.8,"FEMALE_BREAST_COVERED":0.8,"FEET_EXPOSED":0.5,"FEMALE_BREAST_EXPOSED":0.5}',
+  scanner_engine: 'legacy',
+  gen4_enter_threshold: '0.45',
+  gen4_hold_threshold: '0.28',
+  gen4_same_tier_gap_s: '4',
+  gen4_dip_absorb_s: '4',
+  gen4_label_thresholds: '{}',
+  label_severities: '{}',
   hw_decode: '1',
   hover_previews_enabled: '1',
   hover_when_idle: '1',
@@ -188,6 +202,9 @@ export default function SettingsPage() {
   // Segments stored before dense re-sampling that the background job has not reached yet (#141).
   const [refineRemaining, setRefineRemaining] = useState(0)
   const [detectorLabels, setDetectorLabels] = useState<string[]>([])
+  const [gen4Labels, setGen4Labels] = useState<string[]>([])
+  const [defaultSeverities, setDefaultSeverities] = useState<Record<string, string>>({})
+  const [rebucketSummary, setRebucketSummary] = useState<{ updated: number; split: number; section_rescans_queued: number } | null>(null)
   const [libraryRatings, setLibraryRatings] = useState<LibraryRating[]>([])
   const [restarting, setRestarting] = useState(false)
   const [restarted, setRestarted] = useState(false)
@@ -203,7 +220,12 @@ export default function SettingsPage() {
     Promise.all([
       api.get<Settings>('/api/settings'),
       api.get<{ libraries: Library[] }>('/api/libraries').catch(() => ({ libraries: [] })),
-      api.get<{ labels: string[] }>('/api/settings/detector-labels').catch(() => ({ labels: [] })),
+      api.get<{
+        labels: string[]
+        legacy_labels?: string[]
+        gen4_labels?: string[]
+        default_severities?: Record<string, string>
+      }>('/api/settings/detector-labels').catch(() => ({ labels: [] as string[], legacy_labels: [] as string[], gen4_labels: [] as string[], default_severities: {} as Record<string, string> })),
       api.get<{ remaining: number; enabled: boolean }>('/api/segments/refine-status').catch(() => null),
       api.get<LibraryRating[]>('/api/settings/ratings').catch(() => []),
     ]).then(([settings, libs, labels, refine, ratings]) => {
@@ -212,7 +234,9 @@ export default function SettingsPage() {
       setForm({ ...DEFAULT, ...settings })
       setSavedForm({ ...DEFAULT, ...settings })
       setLibraries(libs.libraries)
-      setDetectorLabels(labels.labels)
+      setDetectorLabels(labels.legacy_labels?.length ? labels.legacy_labels : labels.labels)
+      setGen4Labels(labels.gen4_labels ?? [])
+      setDefaultSeverities(labels.default_severities ?? {})
       setLoading(false)
     })
   }, [])
@@ -236,13 +260,15 @@ export default function SettingsPage() {
   const save = async () => {
     setSaving(true)
     setSaved(false)
+    setRebucketSummary(null)
     try {
-      await api.put('/api/settings', form)
+      const res = await api.put<{ ok: boolean; rebucket?: { updated: number; split: number; section_rescans_queued: number } }>('/api/settings', form)
       // The token field is write-only: once saved, it is stored and the box goes back to blank.
       const next = { ...form, plex_token: '', plex_token_set: form.plex_token_set || !!form.plex_token }
       setForm(next)
       setSavedForm(next)
       setSaved(true)
+      if (res?.rebucket) setRebucketSummary(res.rebucket)
       setTimeout(() => setSaved(false), 3000)
     } finally {
       setSaving(false)
@@ -357,6 +383,16 @@ export default function SettingsPage() {
   )
 
   const siglipOff = form.siglip_enabled !== '1'
+  const isGen4 = form.scanner_engine === 'gen4'
+  const severityOverrides: Record<string, string> = (() => {
+    try { return JSON.parse(form.label_severities || '{}') } catch { return {} }
+  })()
+  const setLabelBucket = (label: string, tier: string) => {
+    const next = { ...severityOverrides }
+    if (tier === (defaultSeverities[label] ?? 'minimal')) delete next[label]
+    else next[label] = tier
+    setForm(f => ({ ...f, label_severities: JSON.stringify(next) }))
+  }
 
   return (
     <div className="w-full">
@@ -575,105 +611,181 @@ export default function SettingsPage() {
             <>
               <Card title={t('settings_performance')}>
                 <div className="space-y-4">
+                  <Field label={t('settings_scanner_engine')} hint={t('settings_scanner_engine_hint')}>
+                    <select value={form.scanner_engine} onChange={set('scanner_engine')} className={inputCls + ' max-w-md'}>
+                      <option value="gen4">{t('settings_engine_gen4')}</option>
+                      <option value="legacy">{t('settings_engine_legacy')}</option>
+                    </select>
+                  </Field>
                   <Field label={t('settings_scan_workers')} hint={t('settings_scan_workers_hint')}>
                     <input type="number" min="1" max="12" step="1" value={form.scan_workers} onChange={set('scan_workers')} className={numCls} />
                   </Field>
                   {checkbox('hw_decode', t('settings_hw_decode'), t('settings_hw_decode_hint'))}
+                  {isGen4 && checkbox('ignore_credits', t('settings_ignore_credits'))}
                 </div>
               </Card>
 
-              <Card title={t('settings_nudenet_model')}>
-                <div className="space-y-4">
-                  <Field label={t('settings_nudenet_model')} hint={t('settings_nudenet_model_hint')}>
-                    <select value={form.nudenet_model} onChange={set('nudenet_model')} className={inputCls + ' max-w-sm'}>
-                      <option value="320n">{t('settings_nudenet_320n')}</option>
-                      <option value="640m">{t('settings_nudenet_640m')}</option>
-                    </select>
-                  </Field>
-                  <Field label={t('settings_confidence_threshold')} hint={t('settings_confidence_threshold_hint')}>
-                    <input type="number" min="0.1" max="1" step="0.05" value={form.confidence_threshold} onChange={set('confidence_threshold')} className={numCls} />
-                  </Field>
-                  <Field label={t('settings_scan_step')} hint={t('settings_scan_step_hint')} unit={t('unit_ms_short')}>
-                    <input type="number" min="1000" max="20000" step="500" value={form.scan_step_ms} onChange={set('scan_step_ms')} className={numCls} />
-                  </Field>
-                </div>
-              </Card>
+              {isGen4 ? (
+                <>
+                  <Card title={t('settings_gen4_title')} desc={t('settings_gen4_desc')}>
+                    <div className="space-y-4">
+                      <Field label={t('settings_gen4_enter_threshold')} hint={t('settings_gen4_enter_threshold_hint')}>
+                        <input type="number" min="0.05" max="0.95" step="0.05" value={form.gen4_enter_threshold} onChange={set('gen4_enter_threshold')} className={numCls} />
+                      </Field>
+                      <Field label={t('settings_gen4_hold_threshold')} hint={t('settings_gen4_hold_threshold_hint')}>
+                        <input type="number" min="0.05" max="0.95" step="0.05" value={form.gen4_hold_threshold} onChange={set('gen4_hold_threshold')} className={numCls} />
+                      </Field>
+                      <Field label={t('settings_gen4_same_tier_gap')} hint={t('settings_gen4_same_tier_gap_hint')} unit={t('unit_seconds_short')}>
+                        <input type="number" min="0" max="30" step="1" value={form.gen4_same_tier_gap_s} onChange={set('gen4_same_tier_gap_s')} className={numCls} />
+                      </Field>
+                      <Field label={t('settings_gen4_dip_absorb')} hint={t('settings_gen4_dip_absorb_hint')} unit={t('unit_seconds_short')}>
+                        <input type="number" min="0" max="30" step="1" value={form.gen4_dip_absorb_s} onChange={set('gen4_dip_absorb_s')} className={numCls} />
+                      </Field>
+                      <details className="pt-2 border-t border-hayaa-border">
+                        <summary className="cursor-pointer text-sm font-medium text-gray-300 hover:text-gray-100">
+                          {t('settings_gen4_per_label_thresholds')}
+                        </summary>
+                        <p className="text-xs text-muted mt-1 mb-3">{t('settings_gen4_per_label_thresholds_desc')}</p>
+                        <LabelThresholds
+                          detector="Gen 4"
+                          labels={gen4Labels}
+                          value={form.gen4_label_thresholds}
+                          globalValue={form.gen4_enter_threshold}
+                          onChange={next => setForm(f => ({ ...f, gen4_label_thresholds: next }))}
+                        />
+                      </details>
+                    </div>
+                  </Card>
 
-              <Card title={t('settings_detector_labels')} desc={t('settings_detector_labels_desc')}>
-                <div className="grid sm:grid-cols-2 gap-2">
-                  {detectorLabels.map(label => {
-                    const checked = enabledLabels.includes(label)
-                    const toggle = () => {
-                      const next = checked ? enabledLabels.filter(r => r !== label) : [...enabledLabels, label]
-                      setForm(f => ({ ...f, scan_labels: JSON.stringify(next) }))
-                    }
-                    return (
-                      <label key={label} className="flex items-center gap-2 cursor-pointer">
-                        <input type="checkbox" checked={checked} onChange={toggle} className="w-4 h-4 accent-hayaa-gold" />
-                        <span className={`text-sm ${checked ? 'text-gray-100' : 'text-muted'}`} title={label}>{prettyLabel(label, t)}</span>
-                      </label>
-                    )
-                  })}
-                </div>
-              </Card>
+                  <Card title={t('settings_label_buckets_title')} desc={t('settings_label_buckets_desc')}>
+                    {rebucketSummary && (
+                      <p className="text-xs text-green-400 mb-3" role="status">
+                        {t('settings_rebucket_summary', {
+                          updated: rebucketSummary.updated,
+                          split: rebucketSummary.split,
+                          rescans: rebucketSummary.section_rescans_queued,
+                        })}
+                      </p>
+                    )}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {gen4Labels.map(label => {
+                        const curTier = severityOverrides[label] ?? defaultSeverities[label] ?? 'minimal'
+                        return (
+                          <label key={label} className="flex items-center justify-between gap-2 text-sm text-gray-300 py-0.5">
+                            <span className="truncate" title={label}>{prettyLabel(label, t)}</span>
+                            <select
+                              value={curTier}
+                              onChange={e => setLabelBucket(label, e.target.value)}
+                              className="bg-hayaa-darker border border-hayaa-border rounded px-2 py-1 text-xs text-gray-100 flex-shrink-0"
+                            >
+                              <option value="high">{t('settings_bucket_high')}</option>
+                              <option value="medium">{t('settings_bucket_medium')}</option>
+                              <option value="low">{t('settings_bucket_low')}</option>
+                              <option value="minimal">{t('settings_bucket_minimal')}</option>
+                              <option value="none">{t('settings_bucket_none')}</option>
+                            </select>
+                          </label>
+                        )
+                      })}
+                    </div>
+                  </Card>
+                </>
+              ) : (
+                <>
+                  <Card title={t('settings_nudenet_model')}>
+                    <div className="space-y-4">
+                      <Field label={t('settings_nudenet_model')} hint={t('settings_nudenet_model_hint')}>
+                        <select value={form.nudenet_model} onChange={set('nudenet_model')} className={inputCls + ' max-w-sm'}>
+                          <option value="320n">{t('settings_nudenet_320n')}</option>
+                          <option value="640m">{t('settings_nudenet_640m')}</option>
+                        </select>
+                      </Field>
+                      <Field label={t('settings_confidence_threshold')} hint={t('settings_confidence_threshold_hint')}>
+                        <input type="number" min="0.1" max="1" step="0.05" value={form.confidence_threshold} onChange={set('confidence_threshold')} className={numCls} />
+                      </Field>
+                      <Field label={t('settings_scan_step')} hint={t('settings_scan_step_hint')} unit={t('unit_ms_short')}>
+                        <input type="number" min="1000" max="20000" step="500" value={form.scan_step_ms} onChange={set('scan_step_ms')} className={numCls} />
+                      </Field>
+                    </div>
+                  </Card>
 
-              <Card title={t('settings_per_label_thresholds')} desc={t('settings_per_label_thresholds_desc')}>
-                <LabelThresholds
-                  detector="NudeNet"
-                  labels={enabledLabels}
-                  value={form.label_thresholds}
-                  globalValue={form.confidence_threshold}
-                  onChange={next => setForm(f => ({ ...f, label_thresholds: next }))}
-                />
-              </Card>
+                  <Card title={t('settings_detector_labels')} desc={t('settings_detector_labels_desc')}>
+                    <div className="grid sm:grid-cols-2 gap-2">
+                      {detectorLabels.map(label => {
+                        const checked = enabledLabels.includes(label)
+                        const toggle = () => {
+                          const next = checked ? enabledLabels.filter(r => r !== label) : [...enabledLabels, label]
+                          setForm(f => ({ ...f, scan_labels: JSON.stringify(next) }))
+                        }
+                        return (
+                          <label key={label} className="flex items-center gap-2 cursor-pointer">
+                            <input type="checkbox" checked={checked} onChange={toggle} className="w-4 h-4 accent-hayaa-gold" />
+                            <span className={`text-sm ${checked ? 'text-gray-100' : 'text-muted'}`} title={label}>{prettyLabel(label, t)}</span>
+                          </label>
+                        )
+                      })}
+                    </div>
+                  </Card>
 
-              <Card
-                title={t('settings_sec_siglip')}
-                desc={<>{t('settings_siglip_desc_before')} <span className="text-gray-300">siglip</span>{t('settings_siglip_desc_after')}</>}
-              >
-                <div className="space-y-4">
-                  {checkbox('siglip_enabled', t('settings_siglip_enable'))}
-                  <Field label={t('settings_siglip_threshold')} hint={t('settings_siglip_threshold_hint')}>
-                    <input type="number" min="0.05" max="0.95" step="0.05" value={form.siglip_threshold} onChange={set('siglip_threshold')} disabled={siglipOff} className={numCls} />
-                  </Field>
-                  <Field label={t('settings_siglip_min_hits')} hint={t('settings_siglip_min_hits_hint')}>
-                    <input type="number" min="1" max="6" step="1" value={form.siglip_min_hits} onChange={set('siglip_min_hits')} disabled={siglipOff} className={numCls} />
-                  </Field>
-                  {checkbox('ignore_credits', t('settings_ignore_credits'), undefined, siglipOff)}
-                  <div>
-                    <p className="text-sm font-medium text-gray-300 mb-1">{t('settings_siglip_per_label')}</p>
-                    <p className="text-xs text-muted mb-2">{t('settings_siglip_per_label_desc')}</p>
+                  <Card title={t('settings_per_label_thresholds')} desc={t('settings_per_label_thresholds_desc')}>
                     <LabelThresholds
-                      detector="SigLIP"
+                      detector="NudeNet"
                       labels={enabledLabels}
-                      value={form.siglip_label_thresholds}
-                      globalValue={form.siglip_threshold}
-                      disabled={siglipOff}
-                      onChange={next => setForm(f => ({ ...f, siglip_label_thresholds: next }))}
+                      value={form.label_thresholds}
+                      globalValue={form.confidence_threshold}
+                      onChange={next => setForm(f => ({ ...f, label_thresholds: next }))}
                     />
-                  </div>
-                </div>
-              </Card>
+                  </Card>
 
-              <Card title={t('settings_sec_segments')} desc={t('settings_segments_desc')}>
-                <div className="space-y-4">
-                  <Field label={t('settings_segment_gap')} hint={t('settings_segment_gap_hint')} unit={t('unit_ms_short')}>
-                    <input type="number" min="1000" max="30000" step="500" value={form.segment_gap_ms} onChange={set('segment_gap_ms')} className={numCls} />
-                  </Field>
-                  <Field label={t('settings_min_hits')} hint={t('settings_min_hits_hint')}>
-                    <input type="number" min="1" max="6" step="1" value={form.segment_min_hits} onChange={set('segment_min_hits')} className={numCls} />
-                  </Field>
-                  <Field label={t('settings_refine_step')} hint={t('settings_refine_step_hint')} unit={t('unit_ms_short')}>
-                    <input type="number" min="0" max="5000" step="100" value={form.refine_step_ms} onChange={set('refine_step_ms')} className={numCls} />
-                  </Field>
-                  {refineRemaining > 0 && (
-                    <p className="text-xs text-gray-400" role="status">
-                      {t('settings_refine_remaining', { count: refineRemaining, formatted: formatNumber(refineRemaining) })}
-                    </p>
-                  )}
-                  <VerifierPanel value={form.verifier_loss_pct} onChange={v => setForm(f => ({ ...f, verifier_loss_pct: v }))} />
-                </div>
-              </Card>
+                  <Card
+                    title={t('settings_sec_siglip')}
+                    desc={<>{t('settings_siglip_desc_before')} <span className="text-gray-300">siglip</span>{t('settings_siglip_desc_after')}</>}
+                  >
+                    <div className="space-y-4">
+                      {checkbox('siglip_enabled', t('settings_siglip_enable'))}
+                      <Field label={t('settings_siglip_threshold')} hint={t('settings_siglip_threshold_hint')}>
+                        <input type="number" min="0.05" max="0.95" step="0.05" value={form.siglip_threshold} onChange={set('siglip_threshold')} disabled={siglipOff} className={numCls} />
+                      </Field>
+                      <Field label={t('settings_siglip_min_hits')} hint={t('settings_siglip_min_hits_hint')}>
+                        <input type="number" min="1" max="6" step="1" value={form.siglip_min_hits} onChange={set('siglip_min_hits')} disabled={siglipOff} className={numCls} />
+                      </Field>
+                      {checkbox('ignore_credits', t('settings_ignore_credits'), undefined, siglipOff)}
+                      <div>
+                        <p className="text-sm font-medium text-gray-300 mb-1">{t('settings_siglip_per_label')}</p>
+                        <p className="text-xs text-muted mb-2">{t('settings_siglip_per_label_desc')}</p>
+                        <LabelThresholds
+                          detector="SigLIP"
+                          labels={enabledLabels}
+                          value={form.siglip_label_thresholds}
+                          globalValue={form.siglip_threshold}
+                          disabled={siglipOff}
+                          onChange={next => setForm(f => ({ ...f, siglip_label_thresholds: next }))}
+                        />
+                      </div>
+                    </div>
+                  </Card>
+
+                  <Card title={t('settings_sec_segments')} desc={t('settings_segments_desc')}>
+                    <div className="space-y-4">
+                      <Field label={t('settings_segment_gap')} hint={t('settings_segment_gap_hint')} unit={t('unit_ms_short')}>
+                        <input type="number" min="1000" max="30000" step="500" value={form.segment_gap_ms} onChange={set('segment_gap_ms')} className={numCls} />
+                      </Field>
+                      <Field label={t('settings_min_hits')} hint={t('settings_min_hits_hint')}>
+                        <input type="number" min="1" max="6" step="1" value={form.segment_min_hits} onChange={set('segment_min_hits')} className={numCls} />
+                      </Field>
+                      <Field label={t('settings_refine_step')} hint={t('settings_refine_step_hint')} unit={t('unit_ms_short')}>
+                        <input type="number" min="0" max="5000" step="100" value={form.refine_step_ms} onChange={set('refine_step_ms')} className={numCls} />
+                      </Field>
+                      {refineRemaining > 0 && (
+                        <p className="text-xs text-gray-400" role="status">
+                          {t('settings_refine_remaining', { count: refineRemaining, formatted: formatNumber(refineRemaining) })}
+                        </p>
+                      )}
+                      <VerifierPanel value={form.verifier_loss_pct} onChange={v => setForm(f => ({ ...f, verifier_loss_pct: v }))} />
+                    </div>
+                  </Card>
+                </>
+              )}
             </>
           )}
 
@@ -705,6 +817,9 @@ export default function SettingsPage() {
 
           {section === 'hayaa' && (
             <Card title={t('settings_sec_hayaa')}>
+              {isGen4 && (
+                <p className="text-xs text-amber-300 mb-3" role="status">{t('settings_hayaa_paused_gen4')}</p>
+              )}
               <HayaaPanel />
             </Card>
           )}
@@ -750,23 +865,27 @@ export default function SettingsPage() {
                   )}
                 </div>
               </Card>
-              <Card title={t('settings_prepare_640m')} desc={t('settings_prepare_640m_hint')}>
-                <div className="flex flex-wrap items-center gap-3">
-                  <button type="button" onClick={validateModelPath} disabled={validatingModel} className="btn-outline text-sm">
-                    {validatingModel && <Loader2 size={13} className="animate-spin" />}
-                    {t('settings_download_check_640m')}
-                  </button>
-                  {modelValidationResult && (
-                    <span className={`flex items-center gap-1.5 text-xs ${modelValidationResult.ok ? 'text-green-400' : 'text-red-400'}`}>
-                      {modelValidationResult.ok ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
-                      {modelValidationResult.message}
-                    </span>
-                  )}
-                </div>
-              </Card>
-              <Card title={t('ver_training_title')} desc={t('ver_training_desc')}>
-                <VerifierTraining />
-              </Card>
+              {!isGen4 && (
+                <>
+                  <Card title={t('settings_prepare_640m')} desc={t('settings_prepare_640m_hint')}>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button type="button" onClick={validateModelPath} disabled={validatingModel} className="btn-outline text-sm">
+                        {validatingModel && <Loader2 size={13} className="animate-spin" />}
+                        {t('settings_download_check_640m')}
+                      </button>
+                      {modelValidationResult && (
+                        <span className={`flex items-center gap-1.5 text-xs ${modelValidationResult.ok ? 'text-green-400' : 'text-red-400'}`}>
+                          {modelValidationResult.ok ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
+                          {modelValidationResult.message}
+                        </span>
+                      )}
+                    </div>
+                  </Card>
+                  <Card title={t('ver_training_title')} desc={t('ver_training_desc')}>
+                    <VerifierTraining />
+                  </Card>
+                </>
+              )}
             </>
           )}
         </div>

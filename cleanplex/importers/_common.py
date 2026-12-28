@@ -24,9 +24,8 @@ SEVERITIES = ("low", "medium", "high")
 # tier, "minimal", for incidental body parts (#230).
 ALL_SEVERITIES = ("minimal", "low", "medium", "high")
 
-# NudeNet's label vocabulary: the labels a scanner segment can carry, and what a user
-# may relabel one to.
-DETECTOR_LABELS = (
+# Legacy NudeNet label vocabulary kept for existing segments and Hayaa compatibility.
+LEGACY_DETECTOR_LABELS = (
     "FEMALE_GENITALIA_EXPOSED",
     "FEMALE_BREAST_EXPOSED",
     "MALE_GENITALIA_EXPOSED",
@@ -48,11 +47,83 @@ DETECTOR_LABELS = (
     "FACE_MALE",
 )
 
+# Gen 4 unified dual-backbone + temporal classifier vocabulary (55 merged labels).
+GEN4_CODE_TO_LABEL: dict[str, str] = {
+    # Body (12)
+    "bbf": "FEMALE_BREASTS_BARE",
+    "bnf": "FEMALE_NIPPLE_SHOWING",
+    "pu": "PUSSY_VISIBLE",
+    "pe": "PENIS_VISIBLE",
+    "anf": "ANUS_VISIBLE",
+    "phf": "PUBIC_HAIR_ONLY",
+    "nhf": "WOMAN_NAKED_PARTS_HIDDEN",
+    "nhm": "MAN_NAKED_PARTS_HIDDEN",
+    "buf": "BUTTOCKS_BARE",
+    "bnm": "MALE_CHEST_BARE",
+    "ftf": "WOMAN_BARE_FEET",
+    "lgf": "WOMAN_BARE_LEGS",
+    # Clothing (6)
+    "br": "BRA",
+    "li": "LINGERIE",
+    "paf": "PANTIES_OR_THONG",
+    "bkf": "BIKINI_OR_SWIMSUIT",
+    "cl": "DEEP_CLEAVAGE",
+    "pam": "UNDERWEAR_MAN",
+    # Actions (29)
+    "pv": "PENIS_IN_PUSSY_VISIBLE",
+    "pa2": "PENIS_IN_ANUS_VISIBLE",
+    "bj": "BLOWJOB",
+    "hj": "HAND_ON_PENIS",
+    "lp": "LICKING_PUSSY",
+    "fp": "FINGERING_PUSSY",
+    "faf": "FINGERING_ANUS",
+    "laf": "LICKING_ANUS",
+    "mf": "WOMAN_MASTURBATING",
+    "mm": "MAN_MASTURBATING",
+    "ty": "SEX_TOY_IN_USE",
+    "sn": "SEX_NAKED_GENITALS_HIDDEN",
+    "sb": "SUCKING_OR_LICKING_BREASTS",
+    "tb": "HAND_ON_BARE_BREAST",
+    "sc": "SEX_WITH_CLOTHES_ON",
+    "su": "SEX_UNDER_COVERS",
+    "dh": "GRINDING_WITH_CLOTHES_ON",
+    "fc": "RUBBING_PUSSY_OVER_CLOTHES",
+    "ab": "IN_BED_TOGETHER_NAKED",
+    "st": "STRIPTEASE_OR_LAP_DANCE",
+    "uo": "UNDRESSING_SOMEONE_ELSE",
+    "usf": "WOMAN_UNDRESSING",
+    "usm": "MAN_UNDRESSING",
+    "tuf": "HAND_ON_BARE_BUTTOCKS",
+    "km": "KISSING_ON_MOUTH",
+    "kn": "KISSING_NECK_OR_BODY",
+    "tc": "HAND_ON_BREAST_OVER_CLOTHES",
+    "tkf": "HAND_ON_BUTTOCKS_OVER_CLOTHES",
+    "sbm": "KISSING_OR_LICKING_MAN_CHEST",
+    # Context / metadata only (8: positions + people)
+    "wt": "WOMAN_ON_TOP",
+    "ms": "MAN_ON_TOP",
+    "fb": "FROM_BEHIND",
+    "sd": "STANDING_OR_SIDE",
+    "mw": "MAN_AND_WOMAN",
+    "ww": "WOMEN_ONLY",
+    "mm2": "MEN_ONLY",
+    "gr": "THREE_OR_MORE",
+}
+GEN4_LABELS = tuple(GEN4_CODE_TO_LABEL.values())
+GEN4_CONTEXT_LABELS = frozenset({
+    "WOMAN_ON_TOP", "MAN_ON_TOP", "FROM_BEHIND", "STANDING_OR_SIDE",
+    "MAN_AND_WOMAN", "WOMEN_ONLY", "MEN_ONLY", "THREE_OR_MORE",
+})
+
+# Combined detector label vocabulary (legacy NudeNet + Gen 4) accepted by API validation.
+DETECTOR_LABELS = LEGACY_DETECTOR_LABELS + GEN4_LABELS
+
 # Severity of a detected label, which sets what each viewer level skips: a segment fires
 # when level + rank > 4 (SEVERITY_RANK), so level 4 skips everything, 3 low and up, 2
 # medium and up, 1 only high, 0 nothing (#126, #230). Labels not listed are minimal
 # (covered buttocks, anus and belly, feet, armpits, faces, male breast).
 LABEL_SEVERITY = {
+    # Legacy NudeNet labels
     "FEMALE_GENITALIA_EXPOSED": "high",
     "MALE_GENITALIA_EXPOSED": "high",
     "FEMALE_BREAST_EXPOSED": "high",
@@ -61,21 +132,104 @@ LABEL_SEVERITY = {
     "BELLY_EXPOSED": "medium",
     "FEMALE_GENITALIA_COVERED": "low",
     "FEMALE_BREAST_COVERED": "low",
+    # Gen 4 — High (explicit nudity & explicit sexual acts)
+    "FEMALE_BREASTS_BARE": "high",
+    "FEMALE_NIPPLE_SHOWING": "high",
+    "PUSSY_VISIBLE": "high",
+    "PENIS_VISIBLE": "high",
+    "PENIS_IN_PUSSY_VISIBLE": "high",
+    "PENIS_IN_ANUS_VISIBLE": "high",
+    "BLOWJOB": "high",
+    "HAND_ON_PENIS": "high",
+    "LICKING_PUSSY": "high",
+    "FINGERING_PUSSY": "high",
+    "FINGERING_ANUS": "high",
+    "LICKING_ANUS": "high",
+    "WOMAN_MASTURBATING": "high",
+    "MAN_MASTURBATING": "high",
+    "SEX_TOY_IN_USE": "high",
+    "SEX_NAKED_GENITALS_HIDDEN": "high",
+    "SUCKING_OR_LICKING_BREASTS": "high",
+    "HAND_ON_BARE_BREAST": "high",
+    # Gen 4 — Medium (implicit/clothed sex, hidden full nudity, undressing)
+    "ANUS_VISIBLE": "medium",
+    "PUBIC_HAIR_ONLY": "medium",
+    "WOMAN_NAKED_PARTS_HIDDEN": "medium",
+    "MAN_NAKED_PARTS_HIDDEN": "medium",
+    "SEX_WITH_CLOTHES_ON": "medium",
+    "SEX_UNDER_COVERS": "medium",
+    "GRINDING_WITH_CLOTHES_ON": "medium",
+    "RUBBING_PUSSY_OVER_CLOTHES": "medium",
+    "IN_BED_TOGETHER_NAKED": "medium",
+    "STRIPTEASE_OR_LAP_DANCE": "medium",
+    "UNDRESSING_SOMEONE_ELSE": "medium",
+    "WOMAN_UNDRESSING": "medium",
+    "MAN_UNDRESSING": "medium",
+    "HAND_ON_BARE_BUTTOCKS": "medium",
+    # Gen 4 — Low (bare buttocks, underwear, swimwear, cleavage, kissing)
+    "BUTTOCKS_BARE": "low",
+    "BRA": "low",
+    "LINGERIE": "low",
+    "PANTIES_OR_THONG": "low",
+    "BIKINI_OR_SWIMSUIT": "low",
+    "DEEP_CLEAVAGE": "low",
+    "KISSING_ON_MOUTH": "low",
+    "KISSING_NECK_OR_BODY": "low",
+    "HAND_ON_BREAST_OVER_CLOTHES": "low",
+    "HAND_ON_BUTTOCKS_OVER_CLOTHES": "low",
+    "KISSING_OR_LICKING_MAN_CHEST": "low",
+    # Gen 4 — Minimal (incidental body parts / men's underwear)
+    "MALE_CHEST_BARE": "minimal",
+    "UNDERWEAR_MAN": "minimal",
+    "WOMAN_BARE_LEGS": "minimal",
+    "WOMAN_BARE_FEET": "minimal",
 }
 SEVERITY_RANK = {"minimal": 1, "low": 2, "medium": 3, "high": 4}
+TIER_RANK_WITH_NONE = {"none": 0, **SEVERITY_RANK}
+VALID_LABEL_TIERS = ("none", *ALL_SEVERITIES)
 MAX_LEVEL = 4
 _SEVERITY_ORDER = SEVERITY_RANK
 
 
-def severity_for_labels(labels: str, default: str = "high") -> str:
+def default_severity_for(label: str) -> str:
+    """Return the built-in tier for one label ('none' for context-only Gen 4 tags, else minimal..high)."""
+    if label in GEN4_CONTEXT_LABELS:
+        return "none"
+    return LABEL_SEVERITY.get(label, "minimal")
+
+
+def effective_label_severities(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    """Return the complete {label: tier} map after applying any valid user bucket overrides."""
+    merged = {lbl: default_severity_for(lbl) for lbl in DETECTOR_LABELS}
+    if overrides:
+        for lbl, tier in overrides.items():
+            if lbl in merged and tier in VALID_LABEL_TIERS:
+                merged[lbl] = tier
+    return merged
+
+
+def severity_for_labels(
+    labels: str,
+    default: str = "high",
+    overrides: dict[str, str] | None = None,
+) -> str:
     """Return the highest severity among comma-separated *labels*; *default* if none.
 
+    Context-only labels ('none') are ignored unless no scored label is present.
     Used for scanner output only: imported segments keep the severity their author set.
     """
     found = [lbl.strip() for lbl in (labels or "").split(",") if lbl.strip()]
     if not found:
         return default
-    return max((LABEL_SEVERITY.get(lbl, "minimal") for lbl in found), key=_SEVERITY_ORDER.__getitem__)
+    table = effective_label_severities(overrides) if overrides else None
+    tiers = []
+    for lbl in found:
+        t = table.get(lbl, default_severity_for(lbl)) if table is not None else default_severity_for(lbl)
+        if t != "none":
+            tiers.append(t)
+    if not tiers:
+        return default
+    return max(tiers, key=_SEVERITY_ORDER.__getitem__)
 ACTIONS = ("skip", "mute", "blank", "blur", "fast")
 CHANNELS = ("both", "video", "audio")
 

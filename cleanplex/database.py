@@ -474,6 +474,17 @@ DEFAULT_SETTINGS = {
     "excluded_library_ids": "[]",
     "scan_ratings": "[]",  # empty = scan all ratings
     "scan_labels": '["FEMALE_BREAST_EXPOSED","FEMALE_GENITALIA_EXPOSED","ANUS_EXPOSED","BUTTOCKS_EXPOSED","MALE_GENITALIA_EXPOSED","FEMALE_GENITALIA_COVERED","FEET_EXPOSED","FEMALE_BREAST_COVERED"]',
+    # Gen 4 unified 1-fps dual-backbone + temporal scanner settings.
+    # Defaults to "legacy" so fresh installs without Gen 4 weights keep working out of the box.
+    "scanner_engine": "legacy",
+    "gen4_model_path": "",
+    "gen4_enter_threshold": "0.45",
+    "gen4_hold_threshold": "0.28",
+    "gen4_same_tier_gap_s": "4",
+    "gen4_dip_absorb_s": "4",
+    "gen4_label_thresholds": "{}",
+    # Editable per-label severity bucket overrides: JSON {LABEL: "high"|"medium"|"low"|"minimal"|"none"}.
+    "label_severities": "{}",
     "nudenet_model": "320n",
     # Empty means "use subtitle_scanner.DEFAULT_WORDLIST"; a JSON array overrides it.
     "profanity_wordlist": "",
@@ -598,6 +609,10 @@ async def init_db() -> None:
             # Labels the local re-check found for a pulled claim: Hayaa sends none
             # (ABUSE_RESISTANCE §7), so a pulled segment takes its labels from this server's scan.
             "ALTER TABLE hayaa_claims ADD COLUMN verify_labels TEXT DEFAULT ''",
+            # Compact per-second label runs for Gen 4 segments so label bucket changes re-split
+            # affected segments in milliseconds without re-decoding video.
+            "ALTER TABLE segments ADD COLUMN label_timeline TEXT DEFAULT ''",
+            "ALTER TABLE removed_segments ADD COLUMN label_timeline TEXT DEFAULT ''",
             "CREATE INDEX IF NOT EXISTS idx_scan_jobs_queue ON scan_jobs(status, queue_pos)",
         ]
         for stmt in migrations:
@@ -1950,6 +1965,18 @@ async def get_all_segments(limit: int = 200, offset: int = 0) -> list[dict]:
         return [dict(r) for r in rows]
 
 
+async def get_label_severity_overrides() -> dict[str, str]:
+    """Return user overrides for label -> severity tier from settings."""
+    raw = await get_setting("label_severities", "{}")
+    try:
+        parsed = json.loads(raw or "{}")
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(k): str(v) for k, v in parsed.items() if isinstance(v, str)}
+
+
 async def insert_segment(
     plex_guid: str,
     title: str,
@@ -1967,12 +1994,15 @@ async def insert_segment(
     thumbnail_ms: int | None = None,
     false_positive: int = 0,
     version_id: int | None = None,
+    label_timeline: str = "",
+    mark_refined: bool = False,
 ) -> int:
     """Insert one segment and return its row id; false_positive 2 stores a verifier rejection (inactive, undoable).
 
     Classification defaults describe scanner output so existing callers keep
     their behaviour; importers pass the values parsed from the source file.
     """
+    overrides = await get_label_severity_overrides()
     async with get_connection() as conn:
         vid = version_id
         if vid is None:
@@ -1980,12 +2010,15 @@ async def insert_segment(
                 "SELECT id FROM title_versions WHERE plex_guid=? ORDER BY id LIMIT 1", (plex_guid,)
             )).fetchone()
             vid = int(vrow["id"]) if vrow else 0
+        refined_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if mark_refined else None
         cursor = await conn.execute(
             "INSERT INTO segments(plex_guid, version_id, title, start_ms, end_ms, confidence, thumbnail_path, "
-            "labels, category, severity, action, channel, source, detector, thumbnail_ms, false_positive) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "labels, category, severity, action, channel, source, detector, thumbnail_ms, false_positive, "
+            "label_timeline, refined_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (plex_guid, vid, title, start_ms, end_ms, confidence, thumbnail_path, labels,
-             category, severity, action, channel, source, detector, thumbnail_ms, false_positive),
+             category, severity, action, channel, source, detector, thumbnail_ms, false_positive,
+             label_timeline, refined_ts),
         )
         segment_id = cursor.lastrowid
         # A rescan rewrites segments, so a window the user already marked as a false
@@ -2009,7 +2042,7 @@ async def insert_segment(
             if fixed:
                 await conn.execute(
                     "UPDATE segments SET labels=?, severity=? WHERE id=?",
-                    (fixed["corrected_labels"], severity_for_labels(fixed["corrected_labels"], severity), segment_id),
+                    (fixed["corrected_labels"], severity_for_labels(fixed["corrected_labels"], severity, overrides), segment_id),
                 )
         await conn.commit()
         return segment_id
@@ -2120,7 +2153,8 @@ async def relabel_segment(segment_id: int, labels: list[str], frame_path: str = 
         original = fb["labels"] if fb else (seg["labels"] or "")
         severity = seg["severity"]
         if seg["source"] in ("scanner", "siglip"):
-            severity = severity_for_labels(new, severity)
+            overrides = await get_label_severity_overrides()
+            severity = severity_for_labels(new, severity, overrides)
         await conn.execute("UPDATE segments SET labels=?, severity=? WHERE id=?", (new, severity, segment_id))
 
         frames = [frame_path] if frame_path else []
@@ -2168,6 +2202,79 @@ async def unmark_segment_false_positive(segment_id: int) -> list[str]:
         await conn.execute("UPDATE segments SET false_positive=0 WHERE id=?", (segment_id,))
         await conn.commit()
         return [r["frame_path"] for r in rows if r["frame_path"]]
+
+
+async def get_detector_segments_for_rebucket() -> list[dict]:
+    """Return active detector segments (with media path) so bucket edits can re-tier or split them."""
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            """
+            SELECT s.*,
+                   COALESCE(NULLIF(v.file_path, ''), j.file_path, '') AS file_path,
+                   COALESCE(NULLIF(v.part_files, ''), j.part_files, '') AS part_files,
+                   COALESCE(NULLIF(v.duration_ms, 0), j.duration_ms, 0) AS duration_ms
+            FROM segments s
+            LEFT JOIN title_versions v ON v.id = s.version_id AND s.version_id > 0
+            LEFT JOIN scan_jobs j ON j.plex_guid = s.plex_guid
+            WHERE COALESCE(NULLIF(s.source, ''), 'scanner') IN ('scanner', 'siglip')
+              AND COALESCE(s.false_positive, 0) = 0
+              AND COALESCE(s.labels, '') != ''
+            ORDER BY s.plex_guid, s.start_ms
+            """
+        )
+        return [dict(r) for r in rows]
+
+
+async def apply_rebucket_changes(
+    severity_updates: list[tuple[str, int]],
+    split_replacements: list[tuple[int, list[dict]]],
+) -> tuple[int, int]:
+    """Atomically apply simple severity updates and replace split segments in one transaction.
+
+    Returns (updated_count, replaced_parent_count).
+    """
+    async with get_connection() as conn:
+        if severity_updates:
+            await conn.executemany(
+                "UPDATE segments SET severity=? WHERE id=?",
+                severity_updates,
+            )
+        replaced = 0
+        for old_id, children in split_replacements:
+            old = await (await conn.execute("SELECT * FROM segments WHERE id=?", (old_id,))).fetchone()
+            if old is None:
+                continue
+            await conn.execute("DELETE FROM segments WHERE id=?", (old_id,))
+            for ch in children:
+                await conn.execute(
+                    "INSERT INTO segments(plex_guid, version_id, title, start_ms, end_ms, confidence, "
+                    "thumbnail_path, labels, category, severity, action, channel, source, detector, "
+                    "thumbnail_ms, false_positive, label_timeline, refined_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        old["plex_guid"],
+                        old["version_id"] or 0,
+                        old["title"],
+                        ch["start_ms"],
+                        ch["end_ms"],
+                        ch.get("confidence", old["confidence"] or 0.0),
+                        ch.get("thumbnail_path", old["thumbnail_path"] or ""),
+                        ch["labels"],
+                        old["category"] or "nudity",
+                        ch["severity"],
+                        old["action"] or "skip",
+                        old["channel"] or "both",
+                        old["source"] or "scanner",
+                        ch.get("detector", old["detector"] or ""),
+                        ch.get("thumbnail_ms", old["thumbnail_ms"]),
+                        0,
+                        ch.get("label_timeline", ""),
+                        old["refined_at"],
+                    ),
+                )
+            replaced += 1
+        await conn.commit()
+        return len(severity_updates), replaced
 
 
 async def get_detection_accuracy() -> list[dict]:

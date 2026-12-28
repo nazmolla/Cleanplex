@@ -100,6 +100,8 @@ class HayaaSyncService:
 
     async def run_sync(self, manual: bool, force: bool = False) -> dict[str, Any]:
         """One sync: describe new files, push changed titles, pull consensus, apply it."""
+        if await db.get_setting("scanner_engine", "legacy") == "gen4":
+            raise hayaa.HayaaError("Hayaa sync is paused while the Gen 4 scanner is active.")
         if self._lock.locked():
             raise hayaa.HayaaError("A sync is already running")
         async with self._lock:
@@ -174,6 +176,8 @@ class HayaaSyncService:
     async def auto_sync_due(self, now: float | None = None) -> bool:
         """True when automatic sync is on, linked, not paused and the interval has passed."""
         now = now if now is not None else time.time()
+        if await db.get_setting("scanner_engine", "legacy") == "gen4":
+            return False
         if await db.get_setting("hayaa_auto_sync", "0") != "1" or not hayaa.is_linked() or self.running():
             return False
         settings = await db.get_all_settings()

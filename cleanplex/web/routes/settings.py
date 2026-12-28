@@ -7,7 +7,13 @@ from pydantic import BaseModel, Field, field_validator
 from ...logger import get_logger
 from ... import database as db
 from ... import events
-from ...importers._common import DETECTOR_LABELS as _DETECTOR_LABELS
+from ...importers._common import (
+    DETECTOR_LABELS as _DETECTOR_LABELS,
+    GEN4_LABELS as _GEN4_LABELS,
+    LEGACY_DETECTOR_LABELS as _LEGACY_DETECTOR_LABELS,
+    VALID_LABEL_TIERS as _VALID_LABEL_TIERS,
+    effective_label_severities,
+)
 import cleanplex.plex_client as plex_mod
 from ... import scanner as scan_mod
 from .segments import _invalidate_scan_labels_cache
@@ -52,6 +58,15 @@ class SettingsPayload(BaseModel):
     # JSON {LABEL: 0..1}; a label left out inherits the global threshold.
     label_thresholds: str | None = None
     siglip_label_thresholds: str | None = None
+    # Gen 4 unified scanner settings & editable 4-bucket label severity table.
+    scanner_engine: Literal["legacy", "gen4"] | None = None
+    gen4_model_path: str | None = None
+    gen4_enter_threshold: str | None = Field(None, pattern=r"^(0(\.\d+)?|1(\.0+)?)$")
+    gen4_hold_threshold: str | None = Field(None, pattern=r"^(0(\.\d+)?|1(\.0+)?)$")
+    gen4_same_tier_gap_s: str | None = Field(None, pattern=r"^([0-9]|[1-2][0-9]|30)$")
+    gen4_dip_absorb_s: str | None = Field(None, pattern=r"^([0-9]|[1-2][0-9]|30)$")
+    gen4_label_thresholds: str | None = None
+    label_severities: str | None = None
     hw_decode: Literal["0", "1"] | None = None
     hover_previews_enabled: Literal["0", "1"] | None = None
     hover_when_idle: Literal["0", "1"] | None = None
@@ -59,7 +74,7 @@ class SettingsPayload(BaseModel):
     hover_window_end: str | None = Field(None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
-    @field_validator("label_thresholds", "siglip_label_thresholds")
+    @field_validator("label_thresholds", "siglip_label_thresholds", "gen4_label_thresholds")
     @classmethod
     def _valid_threshold_map(cls, value: str | None) -> str | None:
         """Reject anything but a JSON object of known label -> number in 0..1."""
@@ -76,6 +91,25 @@ class SettingsPayload(BaseModel):
                 raise ValueError(f"unknown label {label!r}")
             if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0 <= threshold <= 1:
                 raise ValueError(f"threshold for {label} must be a number between 0 and 1")
+        return value
+
+    @field_validator("label_severities")
+    @classmethod
+    def _valid_severity_map(cls, value: str | None) -> str | None:
+        """Reject anything but a JSON object of known label -> valid severity tier."""
+        if value is None:
+            return value
+        try:
+            parsed = json.loads(value)
+        except ValueError as exc:
+            raise ValueError("must be a JSON object") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("must be a JSON object")
+        for label, tier in parsed.items():
+            if label not in DETECTOR_LABELS:
+                raise ValueError(f"unknown label {label!r}")
+            if tier not in _VALID_LABEL_TIERS:
+                raise ValueError(f"invalid severity tier {tier!r} for {label}")
         return value
 
 
@@ -144,7 +178,13 @@ async def update_settings(payload: SettingsPayload):
                 scan_workers_changed = True
                 logger.info("%s changing from %s to %s", key, current, data[key])
     
+    prev_severities = await db.get_setting("label_severities", "{}") if "label_severities" in data else None
     await db.update_settings(data)
+
+    rebucket_info = None
+    if "label_severities" in data and data["label_severities"] != prev_severities:
+        overrides = await db.get_label_severity_overrides()
+        rebucket_info = await scan_mod.rebucket_segments_for_severity_change(overrides)
 
     # Invalidate scan_labels cache so the next segment expand reflects the new value.
     if "scan_labels" in data:
@@ -163,13 +203,16 @@ async def update_settings(payload: SettingsPayload):
         await scan_mod.request_scanner_restart()
 
     events.publish("settings_changed")
-    return {"ok": True}
+    out: dict = {"ok": True}
+    if rebucket_info is not None:
+        out["rebucket"] = rebucket_info
+    return out
 
 
 # What this install is connected to and what the user picked from their own libraries. A reset
 # keeps these; every other setting the Settings page saves goes back to its default.
 KEPT_ON_RESET = frozenset({
-    "plex_url", "plex_token", "excluded_library_ids", "scan_ratings", "nudenet_model_path", "profanity_wordlist",
+    "plex_url", "plex_token", "excluded_library_ids", "scan_ratings", "nudenet_model_path", "gen4_model_path", "profanity_wordlist",
 })
 
 
@@ -212,7 +255,15 @@ async def test_connection(payload: TestConnectionPayload | None = None):
 
 @router.get("/detector-labels")
 async def get_detector_labels():
-    return {"labels": DETECTOR_LABELS}
+    """Return known detector labels along with live and default label -> severity tier mappings."""
+    overrides = await db.get_label_severity_overrides()
+    return {
+        "labels": DETECTOR_LABELS,
+        "legacy_labels": list(_LEGACY_DETECTOR_LABELS),
+        "gen4_labels": list(_GEN4_LABELS),
+        "severities": effective_label_severities(overrides),
+        "default_severities": effective_label_severities(),
+    }
 
 
 @router.post("/validate-model-path")

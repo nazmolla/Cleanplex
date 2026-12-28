@@ -11,50 +11,62 @@ interface Props {
   onChange: (id: number, labels: string) => void
 }
 
-// The vocabulary does not change while the app runs, so it is fetched once per page load and
-// shared by every card's button. A failed fetch is not remembered, so the next open retries.
-let labelCache: string[] | null = null
-let labelRequest: Promise<string[]> | null = null
+interface DetectorLabelsPayload {
+  labels: string[]
+  legacy_labels?: string[]
+  gen4_labels?: string[]
+  severities?: Record<string, string>
+}
 
-function loadLabels(): Promise<string[]> {
+// The vocabulary and live severity buckets are fetched once per open/session and shared by cards.
+let labelCache: DetectorLabelsPayload | null = null
+let labelRequest: Promise<DetectorLabelsPayload> | null = null
+
+function loadLabels(): Promise<DetectorLabelsPayload> {
   if (labelCache) return Promise.resolve(labelCache)
   if (!labelRequest) {
-    labelRequest = api.get<{ labels: string[] }>('/api/settings/detector-labels')
-      .then(d => { labelCache = d.labels; return d.labels })
+    labelRequest = api.get<DetectorLabelsPayload>('/api/settings/detector-labels')
+      .then(d => { labelCache = d; return d })
       .finally(() => { labelRequest = null })
   }
   return labelRequest
 }
 
-// The detector tiers, highest first, in step with LABEL_SEVERITY in importers/_common.py
-// (#230). A label not listed is minimal. Inside a tier exposed labels come before covered
-// ones, so the bare male chest heads the minimal list.
+// Fallback tier order matching LABEL_SEVERITY in importers/_common.py when older servers omit severities.
 const TIERS = [
-  { nameKey: 'relabel_tier_high' as const, noteKey: 'relabel_tier_high_note' as const, heading: 'text-red-300', bar: 'border-red-400/70',
+  { key: 'high', nameKey: 'relabel_tier_high' as const, noteKey: 'relabel_tier_high_note' as const, heading: 'text-red-300', bar: 'border-red-400/70',
     labels: ['FEMALE_GENITALIA_EXPOSED', 'MALE_GENITALIA_EXPOSED', 'FEMALE_BREAST_EXPOSED'] },
-  { nameKey: 'relabel_tier_medium' as const, noteKey: 'relabel_tier_medium_note' as const, heading: 'text-amber-300', bar: 'border-amber-400/70',
+  { key: 'medium', nameKey: 'relabel_tier_medium' as const, noteKey: 'relabel_tier_medium_note' as const, heading: 'text-amber-300', bar: 'border-amber-400/70',
     labels: ['BUTTOCKS_EXPOSED', 'ANUS_EXPOSED', 'BELLY_EXPOSED'] },
-  { nameKey: 'relabel_tier_low' as const, noteKey: 'relabel_tier_low_note' as const, heading: 'text-sky-300', bar: 'border-sky-400/70',
+  { key: 'low', nameKey: 'relabel_tier_low' as const, noteKey: 'relabel_tier_low_note' as const, heading: 'text-sky-300', bar: 'border-sky-400/70',
     labels: ['FEMALE_GENITALIA_COVERED', 'FEMALE_BREAST_COVERED'] },
-  { nameKey: 'relabel_tier_minimal' as const, noteKey: 'relabel_tier_minimal_note' as const, heading: 'text-gray-300', bar: 'border-hayaa-border',
+  { key: 'minimal', nameKey: 'relabel_tier_minimal' as const, noteKey: 'relabel_tier_minimal_note' as const, heading: 'text-gray-300', bar: 'border-hayaa-border',
     labels: ['MALE_BREAST_EXPOSED', 'FEET_EXPOSED', 'ARMPITS_EXPOSED',
              'MALE_BREAST_COVERED', 'BUTTOCKS_COVERED', 'ANUS_COVERED', 'BELLY_COVERED',
              'FEET_COVERED', 'ARMPITS_COVERED', 'FACE_FEMALE', 'FACE_MALE'] },
 ]
 const TIER_OF: Record<string, number> = Object.fromEntries(
   TIERS.flatMap((t, i) => t.labels.map(l => [l, i])))
+const KEY_TO_IDX: Record<string, number> = { high: 0, medium: 1, low: 2, minimal: 3, none: 3 }
 
-/** Index into TIERS of the highest tier among the picked labels (the segment's severity). */
-function severityTier(picked: string[]) {
-  return Math.min(...picked.map(l => TIER_OF[l] ?? TIERS.length - 1))
+function tierIndexOf(label: string, severities?: Record<string, string>): number {
+  const s = severities?.[label]
+  if (s && s in KEY_TO_IDX) return KEY_TO_IDX[s]
+  return TIER_OF[label] ?? TIERS.length - 1
 }
 
-/** The labels of the vocabulary grouped by tier; any label the table does not know is minimal. */
-function grouped(all: string[]) {
+/** Index into TIERS of the highest tier among the picked labels (the segment's severity). */
+function severityTier(picked: string[], severities?: Record<string, string>) {
+  const scored = picked.filter(l => severities?.[l] !== 'none')
+  const use = scored.length > 0 ? scored : picked
+  return Math.min(...use.map(l => tierIndexOf(l, severities)))
+}
+
+/** The labels of the vocabulary grouped by live tier from the backend (or built-in fallback). */
+function grouped(all: string[], severities?: Record<string, string>) {
   return TIERS.map((t, i) => ({
     ...t,
-    labels: [...t.labels.filter(l => all.includes(l)),
-             ...(i === TIERS.length - 1 ? all.filter(l => !(l in TIER_OF)) : [])],
+    labels: all.filter(l => tierIndexOf(l, severities) === i),
   })).filter(t => t.labels.length > 0)
 }
 
@@ -67,6 +79,7 @@ export default function RelabelButton({ seg, onChange }: Props) {
   const { t } = useT()
   const [open, setOpen] = useState(false)
   const [all, setAll] = useState<string[]>([])
+  const [severities, setSeverities] = useState<Record<string, string> | undefined>(undefined)
   const [attempt, setAttempt] = useState(0)
   const [picked, setPicked] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
@@ -78,10 +91,23 @@ export default function RelabelButton({ seg, onChange }: Props) {
     if (!open) return
     let cancelled = false
     loadLabels()
-      .then(labels => { if (!cancelled) { setAll(labels); setError('') } })
+      .then(payload => {
+        if (!cancelled) {
+          const cur = (seg.labels || '').split(',').map(l => l.trim()).filter(Boolean)
+          const gen4Set = new Set(payload.gen4_labels ?? [])
+          const hasGen4 = cur.some(l => gen4Set.has(l))
+          // Show Gen 4 vocabulary for Gen 4 segments, legacy NudeNet labels for legacy segments.
+          const list = hasGen4 && payload.gen4_labels?.length
+            ? payload.gen4_labels
+            : (payload.legacy_labels?.length ? payload.legacy_labels : payload.labels)
+          setAll(list)
+          setSeverities(payload.severities)
+          setError('')
+        }
+      })
       .catch(() => { if (!cancelled) setError(t('relabel_load_error')) })
     return () => { cancelled = true }
-  }, [open, attempt, t])
+  }, [open, attempt, t, seg.labels])
 
   const show = () => {
     setPicked((seg.labels || '').split(',').map(l => l.trim()).filter(Boolean))
@@ -132,7 +158,7 @@ export default function RelabelButton({ seg, onChange }: Props) {
             {t('relabel_desc')}
           </p>
           <div className="space-y-3">
-            {grouped(all).map(tier => (
+            {grouped(all, severities).map(tier => (
               <section key={tier.nameKey} className={`border-s-2 ${tier.bar} ps-3`}>
                 <h3 className="text-sm mb-1.5">
                   <span className={`font-medium ${tier.heading}`}>{t(tier.nameKey)}</span>
@@ -156,7 +182,7 @@ export default function RelabelButton({ seg, onChange }: Props) {
           </div>
           {picked.length > 0 && all.length > 0 && (
             <p className="text-xs text-muted mt-3">
-              {t('relabel_severity')} <span className={`font-medium ${TIERS[severityTier(picked)].heading}`}>{t(TIERS[severityTier(picked)].nameKey)}</span>
+              {t('relabel_severity')} <span className={`font-medium ${TIERS[severityTier(picked, severities)].heading}`}>{t(TIERS[severityTier(picked, severities)].nameKey)}</span>
             </p>
           )}
           {all.length === 0 && !error && <p className="text-xs text-muted">{t('relabel_loading')}</p>}
