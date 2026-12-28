@@ -22,7 +22,22 @@ from ... import hover_previews
 from ... import plex_summary
 from ... import scanner as scan_mod
 from ... import segment_files
-from ...importers._common import DETECTOR_LABELS
+from ...importers._common import DETECTOR_LABELS, GEN4_LABELS
+
+_GEN4_LABEL_SET = frozenset(GEN4_LABELS)
+
+
+def _filter_display_labels(seg: dict, enabled_labels: set[str]) -> str:
+    """Apply legacy NudeNet scan_labels filtering only to legacy segments; keep Gen 4 labels intact."""
+    labels = seg.get("labels", "") or ""
+    if not labels or not enabled_labels:
+        return labels
+    if (seg.get("detector") or "").startswith("gen4"):
+        return labels
+    tokens = [l.strip() for l in labels.split(",") if l.strip()]
+    if any(t in _GEN4_LABEL_SET for t in tokens):
+        return ",".join(tokens)
+    return ",".join(t for t in tokens if t in enabled_labels)
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/api", tags=["segments"])
@@ -446,10 +461,7 @@ async def get_segments_batch(data: dict):
     enabled_labels = set(scan_labels_raw) if isinstance(scan_labels_raw, list) else set()
     result = []
     for seg in segments:
-        labels = seg.get("labels", "") or ""
-        if enabled_labels and labels:
-            filtered = [l.strip() for l in labels.split(",") if l.strip() in enabled_labels]
-            labels = ",".join(filtered)
+        labels = _filter_display_labels(seg, enabled_labels)
         result.append({
             "id": seg["id"],
             "plex_guid": seg["plex_guid"],
@@ -514,10 +526,7 @@ async def get_segments_for_title(plex_guid: str, version_id: int | None = None):
     enabled_labels = set(scan_labels_raw) if isinstance(scan_labels_raw, list) else set()
     result = []
     for seg in segments:
-        labels = seg.get("labels", "") or ""
-        if enabled_labels and labels:
-            filtered = [l.strip() for l in labels.split(",") if l.strip() in enabled_labels]
-            labels = ",".join(filtered)
+        labels = _filter_display_labels(seg, enabled_labels)
         result.append({
             "id": seg["id"],
             "plex_guid": seg["plex_guid"],

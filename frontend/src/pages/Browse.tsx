@@ -321,7 +321,7 @@ export default function Browse() {
   // While a filter narrows the list, the list shows the matches directly instead of the levels (#208).
   const flat = titleFiltersActive(tf)
   const panelFilterCount = [tf.status !== 'all', tf.actors.length > 0, tf.rating !== 'all', !!(tf.yearFrom || tf.yearTo), !!(tf.scanFrom || tf.scanTo), tf.showIgnored].filter(Boolean).length
-    + (view === 'segments' ? [sf.state !== 'all', !!sf.origin, sf.labels.size > 0].filter(Boolean).length : 0)
+    + (view === 'segments' ? [sf.state !== 'all', !!sf.origin, sf.labels.size > 0, (sf.severities?.size ?? 0) > 0].filter(Boolean).length : 0)
   const clearFilters = () => { setTf(NO_TITLE_FILTERS); setSf(NO_SEGMENT_FILTERS) }
 
   // ── Sorting ───────────────────────────────────────────────────────────────────

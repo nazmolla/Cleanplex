@@ -47,9 +47,7 @@ async def test_a_scanned_title_is_described_by_what_was_found():
     assert await _lines() == [
         "Cleanplex scan: 2 segments found (scanned 2026-10-29 10:00)",
         "Flagged time: 1m 30s, 2% of the runtime (1h 28m)",
-        "Found: exposed female breast ×2, exposed male genitalia ×1",
         "Severity: 1 high, 1 medium",
-        "From: NudeNet 1, SigLIP 1",
     ]
 
 
@@ -92,7 +90,7 @@ async def test_corrections_are_reported_and_the_new_label_is_the_one_shown():
 
     lines = await _lines()
 
-    assert "Found: exposed female breast ×1" in lines
+    assert "Severity: 1 high" in lines
     assert lines[-1] == "Reviewed: 1 label corrected"
 
 

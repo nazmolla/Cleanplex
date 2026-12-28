@@ -3,6 +3,7 @@ import { api } from '../../api/client'
 import Modal from '../Modal'
 import SegmentPlayer from '../SegmentPlayer'
 import SkipFileImport from '../SkipFileImport'
+import { LabelChips, SeverityBadge } from '../LabelChip'
 import SegmentRow from './SegmentRow'
 import { Segment, SegmentFilters, Title, msToTimecode, segmentLabels, segmentOrigin, segmentPasses, versionLabel } from './model'
 import { useT } from '../../i18n'
@@ -234,7 +235,13 @@ export default function SegmentsView({
       {previewSeg && (
         <Modal
           title={tr('segs_preview_title')}
-          subtitle={<><span dir="ltr">{msToTimecode(previewSeg.start_ms)} → {msToTimecode(previewSeg.end_ms)}</span> · {tr('segs_preview_subtitle')}</>}
+          subtitle={
+            <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+              <span dir="ltr">{msToTimecode(previewSeg.start_ms)} → {msToTimecode(previewSeg.end_ms)}</span>
+              <SeverityBadge severity={previewSeg.severity} />
+              <LabelChips labels={segmentLabels(previewSeg)} size="xxs" />
+            </div>
+          }
           size="xl"
           onClose={() => setPreviewSeg(null)}
         >

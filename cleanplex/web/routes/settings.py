@@ -9,6 +9,7 @@ from ... import database as db
 from ... import events
 from ...importers._common import (
     DETECTOR_LABELS as _DETECTOR_LABELS,
+    GEN4_CONTEXT_LABELS as _GEN4_CONTEXT_LABELS,
     GEN4_LABELS as _GEN4_LABELS,
     LEGACY_DETECTOR_LABELS as _LEGACY_DETECTOR_LABELS,
     VALID_LABEL_TIERS as _VALID_LABEL_TIERS,
@@ -257,10 +258,13 @@ async def test_connection(payload: TestConnectionPayload | None = None):
 async def get_detector_labels():
     """Return known detector labels along with live and default label -> severity tier mappings."""
     overrides = await db.get_label_severity_overrides()
+    engine = (await db.get_setting("scanner_engine", "legacy") or "legacy").strip().lower()
     return {
         "labels": DETECTOR_LABELS,
         "legacy_labels": list(_LEGACY_DETECTOR_LABELS),
         "gen4_labels": list(_GEN4_LABELS),
+        "context_labels": sorted(_GEN4_CONTEXT_LABELS),
+        "scanner_engine": engine,
         "severities": effective_label_severities(overrides),
         "default_severities": effective_label_severities(),
     }

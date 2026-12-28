@@ -10,7 +10,8 @@ import HayaaPanel from '../components/HayaaPanel'
 import hayaaIcon from '../assets/hayaa-icon-64.png'
 import { normalizeRating } from '../utils/ratings'
 import { useT } from '../i18n'
-import { prettyLabel } from '../utils/labels'
+import { prettyLabel, shortLabel } from '../utils/labels'
+import { ALL_TIERS, invalidateDetectorLabelsCache, TIER_LABEL_KEY, tierChipClass, type SeverityTier } from '../utils/labelMeta'
 
 // A content rating in the libraries as Scan ratings compares it (#219); sources are Plex's spellings.
 interface LibraryRating { rating: string; count: number; sources: string[] }
@@ -204,6 +205,8 @@ export default function SettingsPage() {
   const [detectorLabels, setDetectorLabels] = useState<string[]>([])
   const [gen4Labels, setGen4Labels] = useState<string[]>([])
   const [defaultSeverities, setDefaultSeverities] = useState<Record<string, string>>({})
+  const [bucketSearch, setBucketSearch] = useState('')
+  const [bucketTierFilter, setBucketTierFilter] = useState<'all' | SeverityTier>('all')
   const [rebucketSummary, setRebucketSummary] = useState<{ updated: number; split: number; section_rescans_queued: number } | null>(null)
   const [libraryRatings, setLibraryRatings] = useState<LibraryRating[]>([])
   const [restarting, setRestarting] = useState(false)
@@ -263,6 +266,7 @@ export default function SettingsPage() {
     setRebucketSummary(null)
     try {
       const res = await api.put<{ ok: boolean; rebucket?: { updated: number; split: number; section_rescans_queued: number } }>('/api/settings', form)
+      invalidateDetectorLabelsCache()
       // The token field is write-only: once saved, it is stored and the box goes back to blank.
       const next = { ...form, plex_token: '', plex_token_set: form.plex_token_set || !!form.plex_token }
       setForm(next)
@@ -667,26 +671,68 @@ export default function SettingsPage() {
                         })}
                       </p>
                     )}
+                    <div className="flex flex-wrap items-center gap-2 mb-3">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setBucketTierFilter('all')}
+                          aria-pressed={bucketTierFilter === 'all'}
+                          className={`text-xs px-2.5 py-1 rounded-full border transition-colors ${bucketTierFilter === 'all' ? 'bg-hayaa-gold/25 border-hayaa-gold/60 text-hayaa-gold font-medium' : 'border-hayaa-border text-gray-400 hover:text-gray-200'}`}
+                        >
+                          {t('filter_tier_all')}
+                        </button>
+                        {ALL_TIERS.map(tier => (
+                          <button
+                            key={tier}
+                            type="button"
+                            onClick={() => setBucketTierFilter(cur => (cur === tier ? 'all' : tier))}
+                            aria-pressed={bucketTierFilter === tier}
+                            className={`text-xs px-2.5 py-1 rounded-full border transition-colors ${tierChipClass(tier, bucketTierFilter === tier)}`}
+                          >
+                            {t(TIER_LABEL_KEY[tier])}
+                          </button>
+                        ))}
+                      </div>
+                      <input
+                        type="search"
+                        value={bucketSearch}
+                        onChange={e => setBucketSearch(e.target.value)}
+                        placeholder={t('settings_bucket_search')}
+                        className="flex-1 min-w-[160px] sm:max-w-xs sm:ms-auto px-2.5 py-1 bg-hayaa-dark border border-hayaa-border rounded-lg text-xs text-gray-200 placeholder-muted focus:border-hayaa-gold/50"
+                      />
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {gen4Labels.map(label => {
-                        const curTier = severityOverrides[label] ?? defaultSeverities[label] ?? 'minimal'
-                        return (
-                          <label key={label} className="flex items-center justify-between gap-2 text-sm text-gray-300 py-0.5">
-                            <span className="truncate" title={label}>{prettyLabel(label, t)}</span>
-                            <select
-                              value={curTier}
-                              onChange={e => setLabelBucket(label, e.target.value)}
-                              className="bg-hayaa-darker border border-hayaa-border rounded px-2 py-1 text-xs text-gray-100 flex-shrink-0"
-                            >
-                              <option value="high">{t('settings_bucket_high')}</option>
-                              <option value="medium">{t('settings_bucket_medium')}</option>
-                              <option value="low">{t('settings_bucket_low')}</option>
-                              <option value="minimal">{t('settings_bucket_minimal')}</option>
-                              <option value="none">{t('settings_bucket_none')}</option>
-                            </select>
-                          </label>
-                        )
-                      })}
+                      {gen4Labels
+                        .filter(label => {
+                          const curTier = (severityOverrides[label] ?? defaultSeverities[label] ?? 'minimal') as SeverityTier
+                          if (bucketTierFilter !== 'all' && curTier !== bucketTierFilter) return false
+                          const q = bucketSearch.trim().toLowerCase()
+                          if (!q) return true
+                          return (
+                            prettyLabel(label, t).toLowerCase().includes(q)
+                            || shortLabel(label, t).toLowerCase().includes(q)
+                            || label.toLowerCase().includes(q)
+                          )
+                        })
+                        .map(label => {
+                          const curTier = severityOverrides[label] ?? defaultSeverities[label] ?? 'minimal'
+                          return (
+                            <label key={label} className="flex items-center justify-between gap-2 text-sm text-gray-300 py-0.5">
+                              <span className="truncate" title={prettyLabel(label, t)}>{prettyLabel(label, t)}</span>
+                              <select
+                                value={curTier}
+                                onChange={e => setLabelBucket(label, e.target.value)}
+                                className="bg-hayaa-darker border border-hayaa-border rounded px-2 py-1 text-xs text-gray-100 flex-shrink-0"
+                              >
+                                <option value="high">{t('settings_bucket_high')}</option>
+                                <option value="medium">{t('settings_bucket_medium')}</option>
+                                <option value="low">{t('settings_bucket_low')}</option>
+                                <option value="minimal">{t('settings_bucket_minimal')}</option>
+                                <option value="none">{t('settings_bucket_none')}</option>
+                              </select>
+                            </label>
+                          )
+                        })}
                     </div>
                   </Card>
                 </>

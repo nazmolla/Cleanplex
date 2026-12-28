@@ -79,6 +79,7 @@ export interface Segment {
   hover_url?: string
   created_at: string
   labels?: string
+  severity?: string
   source?: string
   detector?: string
   false_positive?: boolean
@@ -193,11 +194,13 @@ export interface SegmentFilters {
   origin: string
   /** Keep segments carrying at least one of these labels; empty = any label. */
   labels: Set<string>
+  /** Keep segments in one of these severity tiers; empty = any severity. */
+  severities?: Set<string>
 }
-export const NO_SEGMENT_FILTERS: SegmentFilters = { state: 'all', origin: '', labels: new Set() }
+export const NO_SEGMENT_FILTERS: SegmentFilters = { state: 'all', origin: '', labels: new Set(), severities: new Set() }
 
 export function segmentFiltersActive(f: SegmentFilters): boolean {
-  return f.state !== 'all' || f.origin !== '' || f.labels.size > 0
+  return f.state !== 'all' || f.origin !== '' || f.labels.size > 0 || (f.severities?.size ?? 0) > 0
 }
 
 export function segmentPasses(s: Segment, f: SegmentFilters): boolean {
@@ -205,6 +208,7 @@ export function segmentPasses(s: Segment, f: SegmentFilters): boolean {
   if (f.state === 'fp_user' && !(s.false_positive && !s.auto_rejected)) return false
   if (f.state === 'fp_verifier' && !s.auto_rejected) return false
   if (f.origin && segmentOrigin(s) !== f.origin) return false
+  if (f.severities && f.severities.size > 0 && !f.severities.has((s.severity || 'high').toLowerCase())) return false
   if (f.labels.size > 0 && !segmentLabels(s).some(l => f.labels.has(l))) return false
   return true
 }

@@ -1,8 +1,18 @@
-import { X } from 'lucide-react'
+import { useMemo, useState } from 'react'
+import { Search, X } from 'lucide-react'
 import { ActorPicker } from './ActorPicker'
 import { SegmentFilters, SegmentState, SEGMENT_STATE_LABEL_KEYS, shortLabel } from './model'
 import { useT } from '../../i18n'
 import { originDisplayName } from '../../utils/segmentOrigin'
+import { prettyLabel } from '../../utils/labels'
+import {
+  ACTIVE_TIERS,
+  sortLabelsByTier,
+  TIER_LABEL_KEY,
+  tierChipClass,
+  tierOfLabel,
+  useDetectorLabels,
+} from '../../utils/labelMeta'
 
 export const STATUS_TABS = ['all', 'pending', 'scanning', 'done', 'failed'] as const
 export type StatusTab = typeof STATUS_TABS[number]
@@ -88,12 +98,30 @@ interface PanelProps {
 /** The filters behind the toolbar's Filters button, inline below the toolbar (not an overlay). */
 export function FilterPanel(p: PanelProps) {
   const { t: tr } = useT()
+  const { severities } = useDetectorLabels()
+  const [labelQuery, setLabelQuery] = useState('')
   const t = p.titles
+  const activeSevs = p.segments.severities ?? new Set<string>()
+  const toggleSeverity = (tier: string) => {
+    const next = new Set(activeSevs)
+    next.has(tier) ? next.delete(tier) : next.add(tier)
+    p.onSegments({ ...p.segments, severities: next })
+  }
   const toggleLabel = (label: string) => {
     const next = new Set(p.segments.labels)
     next.has(label) ? next.delete(label) : next.add(label)
     p.onSegments({ ...p.segments, labels: next })
   }
+  const sortedLabels = useMemo(() => {
+    const ordered = sortLabelsByTier(p.segmentLabels, severities)
+    const q = labelQuery.trim().toLowerCase()
+    if (!q) return ordered
+    return ordered.filter(lbl =>
+      shortLabel(lbl, tr).toLowerCase().includes(q)
+      || prettyLabel(lbl, tr).toLowerCase().includes(q)
+      || lbl.toLowerCase().includes(q),
+    )
+  }, [p.segmentLabels, severities, labelQuery, tr])
   return (
     <div className="mb-3 rounded-xl border border-hayaa-border bg-hayaa-card/60 p-3 space-y-3" id="browse-filters">
       {p.showTitleSection && (
@@ -174,19 +202,54 @@ export function FilterPanel(p: PanelProps) {
               {p.segmentOrigins.map(o => <option key={o} value={o}>{originDisplayName(o, tr)}</option>)}
             </select>
           </label>
+          <div className="sm:col-span-2">
+            <span className={fieldLabel}>{tr('filter_severity')}</span>
+            <div className="flex flex-wrap gap-1.5">
+              {ACTIVE_TIERS.map(tier => {
+                const on = activeSevs.has(tier)
+                return (
+                  <button
+                    key={tier}
+                    type="button"
+                    onClick={() => toggleSeverity(tier)}
+                    aria-pressed={on}
+                    className={`text-xs px-2.5 py-1 rounded-full border transition-colors ${on ? tierChipClass(tier, true) : tierChipClass(tier, false)}`}
+                  >
+                    {tr(TIER_LABEL_KEY[tier])}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
           {p.segmentLabels.length > 0 && (
-            <div className="sm:col-span-2">
-              <span className={fieldLabel}>{tr('filter_labels')}</span>
-              <div className="flex flex-wrap gap-1.5">
-                {p.segmentLabels.map(label => {
+            <div className="sm:col-span-2 xl:col-span-4 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className={fieldLabel + ' mb-0'}>{tr('filter_labels')}</span>
+                {p.segmentLabels.length > 8 && (
+                  <div className="relative w-full sm:w-56">
+                    <Search size={13} className="absolute start-2.5 top-1/2 -translate-y-1/2 text-muted pointer-events-none" />
+                    <input
+                      type="search"
+                      value={labelQuery}
+                      onChange={e => setLabelQuery(e.target.value)}
+                      placeholder={tr('filter_labels_search')}
+                      className="w-full ps-7 pe-2 py-1 bg-hayaa-dark border border-hayaa-border rounded-lg text-xs text-gray-200 placeholder-muted focus:border-hayaa-gold/50"
+                    />
+                  </div>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1.5 max-h-48 overflow-y-auto pe-1">
+                {sortedLabels.map(label => {
                   const on = p.segments.labels.has(label)
+                  const tier = tierOfLabel(label, severities)
                   return (
                     <button
                       key={label}
+                      type="button"
                       onClick={() => toggleLabel(label)}
                       aria-pressed={on}
-                      title={label}
-                      className={`text-xs px-2 py-1 rounded-full border transition-colors ${on ? 'bg-hayaa-gold/20 text-hayaa-gold border-hayaa-gold/50' : 'text-gray-400 border-hayaa-border hover:text-gray-200'}`}
+                      title={prettyLabel(label, tr)}
+                      className={`text-xs px-2.5 py-1 rounded-full border transition-colors ${tierChipClass(tier, on)}`}
                     >
                       {shortLabel(label, tr)}
                     </button>
@@ -225,6 +288,18 @@ export function FilterChips({ titles: t, onTitles, segments: s, onSegments, show
   if (showSegments) {
     if (s.state !== 'all') chips.push({ key: 'state', text: tr(SEGMENT_STATE_LABEL_KEYS[s.state]), clear: () => onSegments({ ...s, state: 'all' }) })
     if (s.origin) chips.push({ key: 'origin', text: tr('filter_chip_origin', { origin: originDisplayName(s.origin, tr) }), clear: () => onSegments({ ...s, origin: '' }) })
+    for (const tier of s.severities ?? []) {
+      const k = tier as keyof typeof TIER_LABEL_KEY
+      chips.push({
+        key: `sev:${tier}`,
+        text: TIER_LABEL_KEY[k] ? tr(TIER_LABEL_KEY[k]) : tier,
+        clear: () => {
+          const n = new Set(s.severities)
+          n.delete(tier)
+          onSegments({ ...s, severities: n })
+        },
+      })
+    }
     for (const label of s.labels) {
       chips.push({ key: `l:${label}`, text: shortLabel(label, tr), clear: () => { const n = new Set(s.labels); n.delete(label); onSegments({ ...s, labels: n }) } })
     }

@@ -2557,7 +2557,7 @@ async def get_segments_for_labels(
         rows = await conn.execute_fetchall(
             f"""
             SELECT s.id, s.plex_guid, s.title, s.start_ms, s.end_ms,
-                   s.confidence, s.labels, s.thumbnail_path, s.thumbnail_ms, s.source, s.detector,
+                   s.confidence, s.labels, s.severity, s.thumbnail_path, s.thumbnail_ms, s.source, s.detector,
                    s.hover_status, j.content_rating, j.media_type, j.rating_key,
                    j.show_rating_key
             FROM segments s
@@ -2598,7 +2598,7 @@ async def get_false_positive_segments(
         rows = await conn.execute_fetchall(
             f"""
             SELECT s.id, s.plex_guid, s.title, s.start_ms, s.end_ms,
-                   s.confidence, s.labels, s.thumbnail_path, s.thumbnail_ms, s.source, s.detector,
+                   s.confidence, s.labels, s.severity, s.thumbnail_path, s.thumbnail_ms, s.source, s.detector,
                    s.hover_status, j.content_rating, j.media_type, j.rating_key,
                    j.show_rating_key, s.false_positive AS fp_state,
                    (SELECT MAX(f.created_at) FROM segment_feedback f

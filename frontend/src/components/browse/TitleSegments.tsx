@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api } from '../../api/client'
 import Modal from '../Modal'
 import SegmentPlayer from '../SegmentPlayer'
+import { LabelChips, SeverityBadge } from '../LabelChip'
 import SegmentRow from './SegmentRow'
-import { MediaVersion, Segment, Title, msToTimecode, versionLabel } from './model'
+import { MediaVersion, Segment, Title, msToTimecode, segmentLabels, versionLabel } from './model'
 import { useT } from '../../i18n'
+import { ACTIVE_TIERS, TIER_LABEL_KEY, tierChipClass } from '../../utils/labelMeta'
 
 interface Props {
   title: Title
@@ -28,6 +30,7 @@ export default function TitleSegments({
   const [segs, setSegs] = useState<Segment[] | null>(null)
   const [failed, setFailed] = useState(false)
   const [previewSeg, setPreviewSeg] = useState<Segment | null>(null)
+  const [tierFilter, setTierFilter] = useState<string>('all')
   const versions = title.versions ?? []
   const multi = versions.length > 1
   const [localVersionId, setLocalVersionId] = useState<number>(() => versions[0]?.id ?? 0)
@@ -60,8 +63,21 @@ export default function TitleSegments({
     ? segs.filter(s => !s.version_id || s.version_id === activeVersionId)
     : segs
 
+  const tierCounts = useMemo(() => {
+    const counts: Record<string, number> = { high: 0, medium: 0, low: 0, minimal: 0 }
+    for (const s of visibleSegs ?? []) {
+      const k = (s.severity || 'high').toLowerCase()
+      if (k in counts) counts[k]++
+    }
+    return counts
+  }, [visibleSegs])
+  const distinctTiers = ACTIVE_TIERS.filter(k => tierCounts[k] > 0).length
+  const shownSegs = visibleSegs && tierFilter !== 'all'
+    ? visibleSegs.filter(s => (s.severity || 'high').toLowerCase() === tierFilter)
+    : visibleSegs
+
   return (
-    <div className="px-3 py-3 ps-10 border-b border-hayaa-border bg-black/20 space-y-2">
+    <div className="px-2 sm:px-3 py-3 sm:ps-10 border-b border-hayaa-border bg-black/20 space-y-2">
       {multi && selectedVer && (
         <div className="flex flex-wrap items-center gap-2 pb-1">
           <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label={t('versions_tablist_aria')}>
@@ -113,13 +129,42 @@ export default function TitleSegments({
       {failed && <p className="text-sm text-red-400">{t('title_segs_load_error')}</p>}
       {!failed && segs === null && <p className="text-xs text-muted" role="status">{t('segs_loading')}</p>}
       {visibleSegs?.length === 0 && <p className="text-xs text-muted">{multi ? t('versions_segs_empty') : t('title_segs_empty')}</p>}
-      {visibleSegs?.map(seg => (
+      {visibleSegs && visibleSegs.length > 0 && distinctTiers > 1 && (
+        <div className="flex flex-wrap items-center gap-1.5 pb-1">
+          <button
+            type="button"
+            onClick={() => setTierFilter('all')}
+            aria-pressed={tierFilter === 'all'}
+            className={`text-xs px-2.5 py-0.5 rounded-full border transition-colors ${tierFilter === 'all' ? 'bg-hayaa-gold/25 border-hayaa-gold/60 text-hayaa-gold font-medium' : 'border-hayaa-border text-gray-400 hover:text-gray-200'}`}
+          >
+            {t('filter_tier_all')} <span className="tabular-nums opacity-80">{visibleSegs.length}</span>
+          </button>
+          {ACTIVE_TIERS.filter(k => tierCounts[k] > 0).map(tier => (
+            <button
+              key={tier}
+              type="button"
+              onClick={() => setTierFilter(cur => (cur === tier ? 'all' : tier))}
+              aria-pressed={tierFilter === tier}
+              className={`text-xs px-2.5 py-0.5 rounded-full border transition-colors ${tierChipClass(tier, tierFilter === tier)}`}
+            >
+              {t(TIER_LABEL_KEY[tier])} <span className="tabular-nums opacity-80">{tierCounts[tier]}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {shownSegs?.map(seg => (
         <SegmentRow key={seg.id} seg={seg} onPreview={setPreviewSeg} onChange={patch} onDeleted={drop} />
       ))}
       {previewSeg && (
         <Modal
           title={t('segs_preview_title')}
-          subtitle={<><span dir="ltr">{msToTimecode(previewSeg.start_ms)} → {msToTimecode(previewSeg.end_ms)}</span> · {t('segs_preview_subtitle')}</>}
+          subtitle={
+            <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+              <span dir="ltr">{msToTimecode(previewSeg.start_ms)} → {msToTimecode(previewSeg.end_ms)}</span>
+              <SeverityBadge severity={previewSeg.severity} />
+              <LabelChips labels={segmentLabels(previewSeg)} size="xxs" />
+            </div>
+          }
           size="xl"
           onClose={() => setPreviewSeg(null)}
         >

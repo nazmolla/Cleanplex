@@ -59,12 +59,12 @@ describe('CategoryMatrix', () => {
   it('says exactly what the nudity level skips, following the level (#126)', async () => {
     mockApi.get.mockResolvedValue(defaults)
     const { rerender } = render(<CategoryMatrix username="alice" enabled={true} />)
-    expect(await screen.findByText('Skips everything detected, including feet, faces and male chests.')).toBeInTheDocument()
+    expect(await screen.findByText('Skips all levels, including Minimal (bare male chest, bare legs, bare feet).')).toBeInTheDocument()
 
     mockApi.get.mockResolvedValue(customised)
     rerender(<CategoryMatrix username="bob" enabled={true} />)
-    expect(await screen.findByText('Skips exposed genitalia, female breasts, buttocks, anus and belly.')).toBeInTheDocument()
-    expect(screen.queryByText(/including feet, faces/)).not.toBeInTheDocument()
+    expect(await screen.findByText('Skips High and Medium severity (adds clothed/covered sex, hidden nudity, undressing).')).toBeInTheDocument()
+    expect(screen.queryByText(/including Minimal/)).not.toBeInTheDocument()
   })
 
   it('renders defaults rather than blank controls for a new user', async () => {
