@@ -132,3 +132,44 @@ def test_severity_overrides_respected():
     assert severity_for_labels("FEMALE_BREASTS_BARE", overrides={"FEMALE_BREASTS_BARE": "low"}) == "low"
     assert gen4_detector.segment_has_mixed_tiers("BRA,FEMALE_BREASTS_BARE") is True
     assert gen4_detector.segment_has_mixed_tiers("BRA,LINGERIE") is False
+
+
+@pytest.mark.asyncio
+async def test_legacy_feedback_does_not_suppress_or_overwrite_gen4(tmp_path):
+    """Old NudeNet/SigLIP false positives and relabels must not carry over onto Gen 4 segments."""
+    db.set_db_path(tmp_path / "test.db")
+    await db.init_db()
+
+    # Legacy NudeNet segment marked false positive, and another relabeled.
+    leg_fp = await db.insert_segment(
+        "imdb://tt1234", "Movie", 10_000, 20_000,
+        labels="FEMALE_BREAST_EXPOSED", severity="high", source="scanner", detector="nudenet-320n",
+    )
+    await db.mark_segment_false_positive(leg_fp)
+    leg_rl = await db.insert_segment(
+        "imdb://tt1234", "Movie", 40_000, 50_000,
+        labels="FEMALE_BREAST_EXPOSED", severity="high", source="scanner", detector="nudenet-320n",
+    )
+    await db.relabel_segment(leg_rl, ["BUTTOCKS_EXPOSED"])
+
+    # Gen 4 scan overlaps both windows -> must stay active and keep Gen 4 labels.
+    g4_a = await db.insert_segment(
+        "imdb://tt1234", "Movie", 12_000, 18_000,
+        labels="MALE_CHEST_BARE", severity="minimal", source="scanner", detector="gen4",
+    )
+    g4_b = await db.insert_segment(
+        "imdb://tt1234", "Movie", 42_000, 48_000,
+        labels="FEMALE_BREASTS_BARE", severity="high", source="scanner", detector="gen4",
+    )
+    seg_a = await db.get_segment_by_id(g4_a)
+    seg_b = await db.get_segment_by_id(g4_b)
+    assert seg_a["false_positive"] == 0
+    assert seg_b["labels"] == "FEMALE_BREASTS_BARE"
+
+    # Gen 4 feedback DOES carry over onto a later Gen 4 rescan.
+    await db.mark_segment_false_positive(g4_a)
+    g4_a2 = await db.insert_segment(
+        "imdb://tt1234", "Movie", 12_000, 18_000,
+        labels="MALE_CHEST_BARE", severity="minimal", source="scanner", detector="gen4",
+    )
+    assert (await db.get_segment_by_id(g4_a2))["false_positive"] == 1

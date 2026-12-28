@@ -579,6 +579,8 @@ class Gen4Engine:
         self.codes: list[str] = list(ckpt["codes"])
         self.labels: list[str] = [GEN4_CODE_TO_LABEL.get(c, c.upper()) for c in self.codes]
         self._nude_ix = [i for i, c in enumerate(self.codes) if c in _NUDE_CONSISTENCY_CODES]
+        self._genital_gate_ix = [i for i, c in enumerate(self.codes) if c in {"pu", "pe", "anf", "pv", "pa2"}]
+        self._sex_gate_ix = [i for i, c in enumerate(self.codes) if c in {"pv", "pa2", "bj", "hj", "lp", "fp", "faf", "laf", "mf", "mm", "ty", "sn"}]
 
         # 1. Load pure-PyTorch JoyTag weights from sibling joytag.pt
         jt_path = ckpt_path.parent / "joytag.pt"
@@ -698,6 +700,17 @@ class Gen4Engine:
                     cd_sum[a:b] += torch.sigmoid(cd_l).cpu().numpy()
         sc_out = sc_sum / len(self.heads)
         cd_out = cd_sum / len(self.heads)
+        # Scale-to-label consistency gate: when the 40k-film ordinal scale head is >=85% sure
+        # there are no genitals (sc[:,3] < 0.15) or no explicit sex (sc[:,4] < 0.15), suppress
+        # phantom explicit genital/sex label spikes on dark kissing/intimate cinema frames.
+        if self._genital_gate_ix:
+            no_gen = sc_out[:, 3] < 0.15
+            if no_gen.any():
+                cd_out[np.ix_(no_gen, self._genital_gate_ix)] = 0.0
+        if self._sex_gate_ix:
+            no_sex = sc_out[:, 4] < 0.15
+            if no_sex.any():
+                cd_out[np.ix_(no_sex, self._sex_gate_ix)] = 0.0
         if self._nude_ix:
             sc_out[:, 2] = np.maximum(sc_out[:, 2], cd_out[:, self._nude_ix].max(axis=1))
         return sc_out, cd_out

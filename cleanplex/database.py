@@ -2023,20 +2023,23 @@ async def insert_segment(
         segment_id = cursor.lastrowid
         # A rescan rewrites segments, so a window the user already marked as a false
         # positive would come back. Detector output overlapping such a window starts
-        # out marked; imports are the user's own data and are left alone.
+        # out marked, scoped to the same detector family (legacy NudeNet/SigLIP
+        # feedback never suppresses or overwrites Gen 4 segments, and vice versa).
         if source in ("scanner", "siglip"):
+            is_gen4 = (detector or "").startswith("gen4")
+            det_cond = "f.detector LIKE 'gen4%'" if is_gen4 else "COALESCE(f.detector, '') NOT LIKE 'gen4%'"
             await conn.execute(
                 "UPDATE segments SET false_positive=1 WHERE id=? AND EXISTS ("
-                "SELECT 1 FROM segment_feedback f WHERE f.plex_guid=? AND f.verdict='false_positive' "
+                f"SELECT 1 FROM segment_feedback f WHERE f.plex_guid=? AND f.verdict='false_positive' AND {det_cond} "
                 "AND (COALESCE(f.version_id, 0) = ? OR COALESCE(f.version_id, 0) = 0 OR ? = 0) "
                 "AND f.start_ms < ? AND f.end_ms > ?)",
                 (segment_id, plex_guid, vid, vid, end_ms, start_ms),
             )
             # Same for a label correction: a rescan must not undo the user's relabel.
             fixed = await (await conn.execute(
-                "SELECT corrected_labels FROM segment_feedback WHERE plex_guid=? AND verdict='relabeled' "
-                "AND (COALESCE(version_id, 0) = ? OR COALESCE(version_id, 0) = 0 OR ? = 0) "
-                "AND corrected_labels != '' AND start_ms < ? AND end_ms > ? ORDER BY id DESC LIMIT 1",
+                f"SELECT corrected_labels FROM segment_feedback f WHERE f.plex_guid=? AND f.verdict='relabeled' AND {det_cond} "
+                "AND (COALESCE(f.version_id, 0) = ? OR COALESCE(f.version_id, 0) = 0 OR ? = 0) "
+                "AND f.corrected_labels != '' AND f.start_ms < ? AND f.end_ms > ? ORDER BY f.id DESC LIMIT 1",
                 (plex_guid, vid, vid, end_ms, start_ms),
             )).fetchone()
             if fixed:
