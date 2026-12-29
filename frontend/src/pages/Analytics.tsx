@@ -7,6 +7,7 @@ import SegmentOriginBadge from '../components/SegmentOriginBadge'
 import FalsePositiveButton, { FalsePositiveTag } from '../components/FalsePositiveButton'
 import RelabelButton from '../components/RelabelButton'
 import { LabelChips, SeverityBadge } from '../components/LabelChip'
+import LabelTreeFilter from '../components/LabelTreeFilter'
 import ThumbnailTime from '../components/ThumbnailTime'
 import SkipAnalytics from '../components/SkipAnalytics'
 import DetectionAccuracy from '../components/DetectionAccuracy'
@@ -30,6 +31,7 @@ import {
   useDetectorLabels,
   type SeverityTier,
 } from '../utils/labelMeta'
+import { buildLabelTree, summarizeSelectedLabels, type ResolvedTreeNode } from '../utils/labelTree'
 
 interface LabelCount {
   label: string
@@ -150,6 +152,138 @@ function BarChart({
   )
 }
 
+// Expandable hierarchical horizontal bar chart for Analytics (top groups -> sub-groups -> individual labels)
+function TreeBarChart({
+  roots,
+  countMap,
+  selectedSet,
+  drillLabel,
+  severities,
+  onToggleGroup,
+  onLeafClick,
+}: {
+  roots: ResolvedTreeNode[]
+  countMap: Record<string, number>
+  selectedSet: ReadonlySet<string>
+  drillLabel: string | null
+  severities?: Record<string, string>
+  onToggleGroup: (labels: string[]) => void
+  onLeafClick: (label: string) => void
+}) {
+  const { t } = useT()
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
+  if (!roots.length) return <p className="text-muted text-sm">{t('analytics_no_data')}</p>
+
+  const sumOf = (labels: readonly string[]) => labels.reduce((acc, l) => acc + (countMap[l] ?? 0), 0)
+  const rootMax = Math.max(1, ...roots.map(r => sumOf(r.allLabels)))
+
+  const toggleOpen = (id: string) => {
+    setExpanded(prev => {
+      const next = new Set(prev)
+      next.has(id) ? next.delete(id) : next.add(id)
+      return next
+    })
+  }
+
+  const renderBranch = (node: ResolvedTreeNode, depth: number, siblingMax: number) => {
+    const total = sumOf(node.allLabels)
+    const pct = siblingMax > 0 ? (total / siblingMax) * 100 : 0
+    const isOpen = expanded.has(node.id)
+    const allSel = node.allLabels.length > 0 && node.allLabels.every(l => selectedSet.has(l))
+    const someSel = !allSel && node.allLabels.some(l => selectedSet.has(l))
+    const name = t(node.nameKey)
+    const childMax = Math.max(
+      1,
+      ...node.children.map(c => sumOf(c.allLabels)),
+      ...node.directLabels.map(l => countMap[l] ?? 0),
+    )
+
+    return (
+      <div key={node.id} className={depth === 0 ? 'rounded-lg border border-hayaa-border/60 bg-hayaa-dark/30 overflow-hidden' : ''}>
+        <div
+          className={`flex items-center gap-1 px-2 py-1.5 transition-colors ${
+            depth === 1 ? 'ps-6' : ''
+          } ${allSel ? 'bg-hayaa-gold/10 ring-1 ring-inset ring-hayaa-gold/30' : someSel ? 'bg-hayaa-gold/5' : 'hover:bg-white/5'}`}
+        >
+          <button
+            type="button"
+            onClick={() => toggleOpen(node.id)}
+            aria-expanded={isOpen}
+            aria-label={isOpen ? t('tree_collapse_aria', { name }) : t('tree_expand_aria', { name })}
+            className="p-1 text-gray-400 hover:text-gray-200 rounded flex-shrink-0"
+          >
+            <ChevronRight size={14} className={`transition-transform ${isOpen ? 'rotate-90' : 'rtl:-scale-x-100'}`} />
+          </button>
+          <button
+            type="button"
+            onClick={() => onToggleGroup(node.allLabels)}
+            aria-pressed={allSel}
+            className="flex-1 min-w-0 text-start flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-3 pe-1"
+          >
+            <div className="flex items-center justify-between gap-2 sm:w-48 sm:flex-shrink-0">
+              <span className={`text-xs truncate ${depth === 0 ? 'font-semibold text-gray-100' : 'font-medium text-gray-200'}`}>
+                {name}
+              </span>
+              <span className="sm:hidden text-xs text-gray-400 tabular-nums flex-shrink-0">{total}</span>
+            </div>
+            <div className="w-full sm:flex-1 h-2 sm:h-2.5 bg-hayaa-border rounded-full overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${depth === 0 ? 'bg-hayaa-gold' : 'bg-hayaa-gold/75'}`}
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+            <div className="hidden sm:block w-12 text-end text-xs text-gray-400 flex-shrink-0 tabular-nums">{total}</div>
+          </button>
+        </div>
+
+        {isOpen && (
+          <div className={`space-y-1 pb-1.5 ${depth === 0 ? 'border-t border-hayaa-border/50 pt-1' : 'pt-0.5'}`}>
+            {[...node.children]
+              .sort((a, b) => sumOf(b.allLabels) - sumOf(a.allLabels))
+              .map(child => renderBranch(child, depth + 1, childMax))}
+            {[...node.directLabels]
+              .sort((a, b) => (countMap[b] ?? 0) - (countMap[a] ?? 0))
+              .map(lbl => {
+                const c = countMap[lbl] ?? 0
+                const lpct = childMax > 0 ? (c / childMax) * 100 : 0
+                const isSel = selectedSet.has(lbl) || drillLabel === lbl
+                const tier = tierOfLabel(lbl, severities)
+                const disp = shortLabel(lbl, t)
+                return (
+                  <button
+                    key={lbl}
+                    type="button"
+                    onClick={() => onLeafClick(lbl)}
+                    aria-pressed={isSel}
+                    aria-label={t('analytics_bar_aria', { label: disp, count: c })}
+                    className={`w-full text-start flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-3 pe-3 py-1 rounded transition-colors ${
+                      depth === 0 ? 'ps-8' : 'ps-11'
+                    } ${isSel ? 'bg-hayaa-gold/10' : 'hover:bg-white/5'}`}
+                  >
+                    <div className="flex items-center justify-between gap-2 sm:w-44 sm:flex-shrink-0">
+                      <span className="text-xs text-gray-300 truncate" title={prettyLabel(lbl, t)}>{disp}</span>
+                      <span className="sm:hidden text-xs text-gray-400 tabular-nums flex-shrink-0">{c}</span>
+                    </div>
+                    <div className="w-full sm:flex-1 h-2 bg-hayaa-border rounded-full overflow-hidden">
+                      <div
+                        className={`h-full ${tierFillClass(tier)} rounded-full transition-all duration-300`}
+                        style={{ width: `${lpct}%` }}
+                      />
+                    </div>
+                    <div className="hidden sm:block w-12 text-end text-xs text-gray-400 flex-shrink-0 tabular-nums">{c}</div>
+                  </button>
+                )
+              })}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  const orderedRoots = [...roots].sort((a, b) => sumOf(b.allLabels) - sumOf(a.allLabels))
+  return <div className="space-y-1.5">{orderedRoots.map(r => renderBranch(r, 0, rootMax))}</div>
+}
+
 type SortKey = 'score' | 'added' | 'marked'
 interface SortSpec { sort: SortKey; order: 'asc' | 'desc' }
 
@@ -252,6 +386,7 @@ export default function Analytics() {
   const [engineFilter, setEngineFilter] = useState<'all' | 'gen4' | 'legacy'>('all')
   const [labelSearch, setLabelSearch] = useState('')
   const [showAllBars, setShowAllBars] = useState(false)
+  const [chartView, setChartView] = useState<'auto' | 'tree' | 'flat'>('auto')
 
   // Drill-down: rating breakdown for a selected label
   const [drillLabel, setDrillLabel] = useState<string | null>(null)
@@ -624,6 +759,35 @@ export default function Analytics() {
   const maxRatingCount = ratingCounts[0]?.count ?? 0
   const totalPages = Math.ceil(totalSegments / PAGE_SIZE)
 
+  const countMap = useMemo(
+    () => Object.fromEntries(filteredLabelCounts.map(lc => [lc.label, lc.count])),
+    [filteredLabelCounts],
+  )
+  const filteredLabelsOnly = useMemo(() => filteredLabelCounts.map(lc => lc.label), [filteredLabelCounts])
+  const chartTreeRoots = useMemo(
+    () => buildLabelTree(filteredLabelsOnly, liveSeverities),
+    [filteredLabelsOnly, liveSeverities],
+  )
+  const selectedSet = useMemo(() => new Set(selectedLabels), [selectedLabels])
+  const summaryChips = useMemo(
+    () => summarizeSelectedLabels(selectedSet, labelCounts.map(lc => lc.label), t, liveSeverities),
+    [selectedSet, labelCounts, t, liveSeverities],
+  )
+  const useTreeChart = chartView === 'tree' || (chartView === 'auto' && labelCounts.length > 6 && !labelSearch.trim())
+
+  const toggleGroupLabels = (labels: string[]) => {
+    const allOn = labels.length > 0 && labels.every(l => selectedSet.has(l))
+    setSelectedLabels(prev => {
+      const next = new Set(prev)
+      if (allOn) {
+        for (const l of labels) next.delete(l)
+      } else {
+        for (const l of labels) next.add(l)
+      }
+      return Array.from(next)
+    })
+  }
+
   return (
     <div className="space-y-6">
       <h1 className="text-2xl font-bold text-gray-100">{t('analytics_title')}</h1>
@@ -692,6 +856,19 @@ export default function Analytics() {
                         ))}
                       </div>
                     )}
+                    <div className="flex p-0.5 gap-0.5 rounded-lg bg-black/25 border border-hayaa-border">
+                      {(['tree', 'flat'] as const).map(mode => (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => setChartView(mode)}
+                          aria-pressed={useTreeChart ? mode === 'tree' : mode === 'flat'}
+                          className={`px-2 py-0.5 text-xs rounded-md transition-colors ${(useTreeChart ? mode === 'tree' : mode === 'flat') ? 'bg-hayaa-gold text-black font-semibold' : 'text-gray-400 hover:text-gray-100'}`}
+                        >
+                          {t(mode === 'tree' ? 'analytics_view_tree' : 'analytics_view_flat')}
+                        </button>
+                      ))}
+                    </div>
                     <div className="relative flex-1 min-w-[160px] sm:max-w-xs sm:ms-auto">
                       <Search size={13} className="absolute start-2.5 top-1/2 -translate-y-1/2 text-muted pointer-events-none" />
                       <input
@@ -704,30 +881,44 @@ export default function Analytics() {
                     </div>
                   </div>
                 )}
-                <BarChart
-                  data={visibleBars.map(lc => {
-                    const tier = tierOfLabel(lc.label, liveSeverities)
-                    return {
-                      key: lc.label,
-                      count: lc.count,
-                      tooltip: prettyLabel(lc.label, t),
-                      barClass: tierFillClass(tier),
-                    }
-                  })}
-                  maxVal={maxLabelCount}
-                  selectedBar={drillLabel}
-                  onBarClick={handleBarClick}
-                />
-                {filteredLabelCounts.length > BAR_LIMIT && (
-                  <button
-                    type="button"
-                    onClick={() => setShowAllBars(v => !v)}
-                    className="btn-outline text-xs"
-                  >
-                    {showAllBars
-                      ? t('analytics_show_top_labels', { count: BAR_LIMIT })
-                      : t('analytics_show_all_labels', { count: filteredLabelCounts.length })}
-                  </button>
+                {useTreeChart ? (
+                  <TreeBarChart
+                    roots={chartTreeRoots}
+                    countMap={countMap}
+                    selectedSet={selectedSet}
+                    drillLabel={drillLabel}
+                    severities={liveSeverities}
+                    onToggleGroup={toggleGroupLabels}
+                    onLeafClick={handleBarClick}
+                  />
+                ) : (
+                  <>
+                    <BarChart
+                      data={visibleBars.map(lc => {
+                        const tier = tierOfLabel(lc.label, liveSeverities)
+                        return {
+                          key: lc.label,
+                          count: lc.count,
+                          tooltip: prettyLabel(lc.label, t),
+                          barClass: tierFillClass(tier),
+                        }
+                      })}
+                      maxVal={maxLabelCount}
+                      selectedBar={drillLabel}
+                      onBarClick={handleBarClick}
+                    />
+                    {filteredLabelCounts.length > BAR_LIMIT && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllBars(v => !v)}
+                        className="btn-outline text-xs"
+                      >
+                        {showAllBars
+                          ? t('analytics_show_top_labels', { count: BAR_LIMIT })
+                          : t('analytics_show_all_labels', { count: filteredLabelCounts.length })}
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             )}
@@ -763,34 +954,42 @@ export default function Analytics() {
 
 
           <CollapsibleSection id="analytics.filter" title={t('analytics_sec_filter')}>
-            <div className="flex flex-wrap gap-1.5 max-h-56 overflow-y-auto pe-1">
-              {filteredLabelCounts.map(lc => {
-                const active = selectedLabels.includes(lc.label)
-                const tier = tierOfLabel(lc.label, liveSeverities)
-                return (
-                  <button
-                    key={lc.label}
-                    onClick={() => toggleLabel(lc.label)}
-                    title={prettyLabel(lc.label, t)}
-                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium transition-colors border ${tierChipClass(tier, active)}`}
+            {summaryChips.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 mb-3">
+                {summaryChips.map(chip => (
+                  <span
+                    key={chip.key}
+                    className="inline-flex items-center gap-1 text-xs ps-2.5 pe-1.5 py-0.5 rounded-full bg-hayaa-gold/15 text-hayaa-gold border border-hayaa-gold/40"
                   >
-                    {shortLabel(lc.label, t)}
-                    <span className={`tabular-nums ${active ? 'text-hayaa-gold/80' : 'opacity-70'}`}>
-                      {lc.count}
-                    </span>
-                    {active && <X size={11} />}
-                  </button>
-                )
-              })}
-            </div>
-            {selectedLabels.length > 0 && (
-              <button
-                onClick={() => setSelectedLabels([])}
-                className="mt-2 text-xs text-gray-400 hover:text-gray-300 transition-colors"
-              >
-                {t('common_clear_all')}
-              </button>
+                    {chip.text}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedLabels(prev => prev.filter(l => !chip.labels.includes(l)))
+                      }}
+                      aria-label={t('filter_remove_aria', { text: chip.text })}
+                      className="p-0.5 rounded-full hover:bg-hayaa-gold/20"
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setSelectedLabels([])}
+                  className="text-xs text-gray-400 hover:text-gray-200 px-1"
+                >
+                  {t('common_clear_all')}
+                </button>
+              </div>
             )}
+            <LabelTreeFilter
+              availableLabels={filteredLabelsOnly}
+              selected={selectedSet}
+              onChange={next => setSelectedLabels(Array.from(next))}
+              counts={countMap}
+              maxHeightClass="max-h-80"
+            />
           </CollapsibleSection>
 
           {/* ── Segment list for selected labels ─────────────────────────────── */}

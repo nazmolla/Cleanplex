@@ -1069,7 +1069,7 @@ export default function Browse() {
             showSegmentSection={view === 'segments'}
           />
         ) : (
-          <FilterChips titles={showTitleFilters ? { ...tf, name: '' } : NO_TITLE_FILTERS} onTitles={patchTf} segments={sf} onSegments={setSf} showSegments={view === 'segments'} onClearAll={clearFilters} />
+          <FilterChips titles={showTitleFilters ? { ...tf, name: '' } : NO_TITLE_FILTERS} onTitles={patchTf} segments={sf} onSegments={setSf} availableLabels={segOptions.labels} showSegments={view === 'segments'} onClearAll={clearFilters} />
         )}
 
         {/* One thin line for running scans (#110), and the result of the last action. */}
