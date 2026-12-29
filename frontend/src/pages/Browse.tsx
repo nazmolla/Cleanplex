@@ -777,6 +777,8 @@ export default function Browse() {
     ? { kind: 'still', src: t.thumb_url }
     : { kind: 'poster', src: t.poster_url || t.thumb_url })
 
+  const listScrollRef = useRef<HTMLDivElement | null>(null)
+  const titleRowRefs = useRef<Record<string, HTMLDivElement | null>>({})
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const toggleExpanded = (guid: string) => setExpanded(prev => {
     const next = new Set(prev)
@@ -784,6 +786,30 @@ export default function Browse() {
     else next.add(guid)
     return next
   })
+
+  // Collapse an expanded title and bring its row back into view if the user had scrolled deep into its scenes.
+  const collapseTitle = (guid: string) => {
+    setExpanded(prev => {
+      if (!prev.has(guid)) return prev
+      const next = new Set(prev)
+      next.delete(guid)
+      return next
+    })
+    requestAnimationFrame(() => {
+      const el = titleRowRefs.current[guid]
+      const container = listScrollRef.current
+      if (!el || !container) return
+      const elRect = el.getBoundingClientRect()
+      const contRect = container.getBoundingClientRect()
+      if (elRect.top < contRect.top || elRect.top > contRect.bottom - 48) {
+        el.scrollIntoView?.({ block: 'nearest' })
+      }
+    })
+  }
+
+  const scrollToTitleTop = (guid: string) => {
+    titleRowRefs.current[guid]?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+  }
 
   const renderRow = (row: Row) => {
     if (row.kind === 'library') {
@@ -836,7 +862,10 @@ export default function Browse() {
     const { name, context } = nameOf(t)
     const open = expanded.has(t.plex_guid)
     return (
-      <div key={t.plex_guid}>
+      <div
+        key={t.plex_guid}
+        ref={el => { titleRowRefs.current[t.plex_guid] = el }}
+      >
       <BrowseRow
         image={titleImage(t)}
         name={name}
@@ -868,7 +897,10 @@ export default function Browse() {
       {open && (
         <TitleSegments
           title={t}
+          titleLabel={name}
           onChanged={x => reloadLibrary(x.library_id)}
+          onCollapse={() => collapseTitle(t.plex_guid)}
+          onScrollToTop={() => scrollToTitleTop(t.plex_guid)}
           selectedVersionId={selectedVersions[t.plex_guid]}
           onSelectVersion={vid => setSelectedVersions(prev => ({ ...prev, [t.plex_guid]: vid }))}
           onScanVersion={(title, vid, now) => scanTitles([title], now, vid)}
@@ -1095,7 +1127,7 @@ export default function Browse() {
           </div>
         )}
 
-        <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden pe-1 pb-6">
+        <div ref={listScrollRef} className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden pe-1 pb-6">
           {loading ? (
             <div className="text-muted text-sm">{tr('common_loading')}</div>
           ) : level === 'title' && !scopeTitle ? (
@@ -1148,9 +1180,9 @@ export default function Browse() {
               {rows.length === 0 ? (
                 <div className="text-muted text-sm py-8 text-center">{tr('browse_empty_matches')}</div>
               ) : (
-                <div className="rounded-xl border border-hayaa-border bg-hayaa-card overflow-hidden">
+                <div className="rounded-xl border border-hayaa-border bg-hayaa-card overflow-clip">
                   {/* Column header; becomes the bulk-action bar while something is selected. */}
-                  <div className="sticky top-0 z-10 flex items-center gap-3 px-3 py-2 bg-hayaa-dark border-b border-hayaa-border text-[11px] uppercase tracking-wide text-muted">
+                  <div className="sticky top-0 z-10 flex items-center gap-3 px-3 py-2 bg-hayaa-dark border-b border-hayaa-border text-[11px] uppercase tracking-wide text-muted rounded-t-xl">
                     <input
                       type="checkbox"
                       checked={allSelected}

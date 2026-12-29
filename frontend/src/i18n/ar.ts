@@ -1074,6 +1074,10 @@ export const ar: DictionarySchema<typeof en> = {
   segs_preview_subtitle: 'يشمل المقطع 5 ثوانٍ قبل البداية وبعد النهاية',
   title_segs_load_error: 'تعذّر تحميل المقاطع. اطوِ الصف ثم افتحه للمحاولة مجددًا.',
   title_segs_empty: 'لا توجد مقاطع لهذا العنوان.',
+  title_segs_collapse: 'طي',
+  title_segs_collapse_title: 'طي {name}',
+  title_segs_back_to_top: 'للأعلى',
+  title_segs_back_to_top_aria: 'الانتقال لأعلى {name}',
 
   // Markers & model
   unknown_show: 'مسلسل غير معروف',

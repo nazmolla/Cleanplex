@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { ArrowUp, ChevronUp } from 'lucide-react'
 import { api } from '../../api/client'
 import Modal from '../Modal'
 import SegmentPlayer from '../SegmentPlayer'
@@ -10,8 +11,12 @@ import { ACTIVE_TIERS, TIER_LABEL_KEY, tierChipClass } from '../../utils/labelMe
 
 interface Props {
   title: Title
+  /** Display name shown in the sticky collapse bar when scrolled deep into a title's segments. */
+  titleLabel?: string
   /** A segment changed or was deleted: the title's counts in Browse are out of date. */
   onChanged: (t: Title) => void
+  onCollapse?: () => void
+  onScrollToTop?: () => void
   selectedVersionId?: number
   onSelectVersion?: (versionId: number) => void
   onScanVersion?: (t: Title, versionId: number, now: boolean) => void
@@ -24,7 +29,8 @@ interface Props {
  * to the selected version.
  */
 export default function TitleSegments({
-  title, onChanged, selectedVersionId, onSelectVersion, onScanVersion, onDeleteVersionSegments,
+  title, titleLabel, onChanged, onCollapse, onScrollToTop,
+  selectedVersionId, onSelectVersion, onScanVersion, onDeleteVersionSegments,
 }: Props) {
   const { t } = useT()
   const [segs, setSegs] = useState<Segment[] | null>(null)
@@ -76,85 +82,157 @@ export default function TitleSegments({
     ? visibleSegs.filter(s => (s.severity || 'high').toLowerCase() === tierFilter)
     : visibleSegs
 
+  const displayName = titleLabel || title.title
+  const showStickyBar = Boolean(visibleSegs && visibleSegs.length > 0 && (onCollapse || distinctTiers > 1))
+
   return (
-    <div className="px-2 sm:px-3 py-3 sm:ps-10 border-b border-hayaa-border bg-black/20 space-y-2">
-      {multi && selectedVer && (
-        <div className="flex flex-wrap items-center gap-2 pb-1">
-          <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label={t('versions_tablist_aria')}>
-            {versions.map(v => {
-              const active = v.id === selectedVer.id
-              return (
+    <div className="border-b border-hayaa-border bg-black/20">
+      {showStickyBar && (
+        <div className="sticky top-0 z-20 px-2.5 sm:px-3 sm:ps-10 py-2 bg-hayaa-dark/95 backdrop-blur-sm border-b border-hayaa-border space-y-1.5">
+          {onCollapse && visibleSegs && (
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={onCollapse}
+                title={t('title_segs_collapse_title', { name: displayName })}
+                className="flex items-center gap-1.5 min-w-0 flex-1 text-start group"
+              >
+                <ChevronUp size={15} className="text-hayaa-gold flex-shrink-0" aria-hidden="true" />
+                <span className="text-xs sm:text-sm font-medium text-gray-100 truncate group-hover:text-hayaa-gold transition-colors">
+                  {displayName}
+                </span>
+                <span className="text-[11px] text-muted tabular-nums flex-shrink-0">
+                  {tierFilter === 'all' ? visibleSegs.length : `${shownSegs?.length ?? 0}/${visibleSegs.length}`}
+                </span>
+              </button>
+              <div className="flex items-center gap-1.5 flex-shrink-0">
+                {onScrollToTop && (
+                  <button
+                    type="button"
+                    onClick={onScrollToTop}
+                    aria-label={t('title_segs_back_to_top_aria', { name: displayName })}
+                    title={t('title_segs_back_to_top_aria', { name: displayName })}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-hayaa-border text-xs text-gray-300 hover:text-white hover:bg-white/5 transition-colors"
+                  >
+                    <ArrowUp size={13} aria-hidden="true" />
+                    <span className="hidden sm:inline">{t('title_segs_back_to_top')}</span>
+                  </button>
+                )}
                 <button
-                  key={v.id}
                   type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => pickVersion(v.id)}
-                  title={v.file_path}
-                  className={`px-2.5 py-1 rounded text-xs flex items-center gap-1.5 border ${
-                    active
-                      ? 'bg-hayaa-gold/15 border-hayaa-gold text-hayaa-gold'
-                      : 'border-hayaa-border text-gray-300 hover:text-white'
-                  }`}
+                  onClick={onCollapse}
+                  aria-label={t('title_segs_collapse_title', { name: displayName })}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-hayaa-gold/40 bg-hayaa-gold/10 text-xs font-medium text-hayaa-gold hover:bg-hayaa-gold/20 transition-colors"
                 >
-                  <span className="font-medium">{versionLabel(v, dupRes, t)}</span>
-                  <span className="text-[11px] text-muted">{v.status}</span>
-                  <span className="text-[11px] tabular-nums text-muted">({v.segment_count})</span>
+                  <ChevronUp size={13} aria-hidden="true" />
+                  <span>{t('title_segs_collapse')}</span>
                 </button>
-              )
-            })}
-          </div>
-          <div className="ms-auto flex items-center gap-1.5">
-            {onScanVersion && (
+              </div>
+            </div>
+          )}
+          {visibleSegs && distinctTiers > 1 && (
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
               <button
                 type="button"
-                onClick={() => onScanVersion(title, selectedVer.id, true)}
-                className="btn-outline text-xs py-1 px-2"
+                onClick={() => setTierFilter('all')}
+                aria-pressed={tierFilter === 'all'}
+                className={`flex-shrink-0 text-xs px-2.5 py-0.5 rounded-full border transition-colors ${tierFilter === 'all' ? 'bg-hayaa-gold/25 border-hayaa-gold/60 text-hayaa-gold font-medium' : 'border-hayaa-border text-gray-400 hover:text-gray-200'}`}
               >
-                {t('versions_scan')}
+                {t('filter_tier_all')} <span className="tabular-nums opacity-80">{visibleSegs.length}</span>
               </button>
-            )}
-            {onDeleteVersionSegments && (selectedVer.segment_count > 0 || (selectedVer.false_positive_count ?? 0) > 0) && (
-              <button
-                type="button"
-                onClick={() => onDeleteVersionSegments(title, selectedVer.id)}
-                className="btn-danger text-xs py-1 px-2"
-              >
-                {t('versions_delete_segments')}
-              </button>
-            )}
-          </div>
+              {ACTIVE_TIERS.filter(k => tierCounts[k] > 0).map(tier => (
+                <button
+                  key={tier}
+                  type="button"
+                  onClick={() => setTierFilter(cur => (cur === tier ? 'all' : tier))}
+                  aria-pressed={tierFilter === tier}
+                  className={`flex-shrink-0 text-xs px-2.5 py-0.5 rounded-full border transition-colors ${tierChipClass(tier, tierFilter === tier)}`}
+                >
+                  {t(TIER_LABEL_KEY[tier])} <span className="tabular-nums opacity-80">{tierCounts[tier]}</span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
-      {failed && <p className="text-sm text-red-400">{t('title_segs_load_error')}</p>}
-      {!failed && segs === null && <p className="text-xs text-muted" role="status">{t('segs_loading')}</p>}
-      {visibleSegs?.length === 0 && <p className="text-xs text-muted">{multi ? t('versions_segs_empty') : t('title_segs_empty')}</p>}
-      {visibleSegs && visibleSegs.length > 0 && distinctTiers > 1 && (
-        <div className="flex flex-wrap items-center gap-1.5 pb-1">
-          <button
-            type="button"
-            onClick={() => setTierFilter('all')}
-            aria-pressed={tierFilter === 'all'}
-            className={`text-xs px-2.5 py-0.5 rounded-full border transition-colors ${tierFilter === 'all' ? 'bg-hayaa-gold/25 border-hayaa-gold/60 text-hayaa-gold font-medium' : 'border-hayaa-border text-gray-400 hover:text-gray-200'}`}
-          >
-            {t('filter_tier_all')} <span className="tabular-nums opacity-80">{visibleSegs.length}</span>
-          </button>
-          {ACTIVE_TIERS.filter(k => tierCounts[k] > 0).map(tier => (
+      <div className="px-2 sm:px-3 py-3 sm:ps-10 space-y-2">
+        {multi && selectedVer && (
+          <div className="flex flex-wrap items-center gap-2 pb-1">
+            <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label={t('versions_tablist_aria')}>
+              {versions.map(v => {
+                const active = v.id === selectedVer.id
+                return (
+                  <button
+                    key={v.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => pickVersion(v.id)}
+                    title={v.file_path}
+                    className={`px-2.5 py-1 rounded text-xs flex items-center gap-1.5 border ${
+                      active
+                        ? 'bg-hayaa-gold/15 border-hayaa-gold text-hayaa-gold'
+                        : 'border-hayaa-border text-gray-300 hover:text-white'
+                    }`}
+                  >
+                    <span className="font-medium">{versionLabel(v, dupRes, t)}</span>
+                    <span className="text-[11px] text-muted">{v.status}</span>
+                    <span className="text-[11px] tabular-nums text-muted">({v.segment_count})</span>
+                  </button>
+                )
+              })}
+            </div>
+            <div className="ms-auto flex items-center gap-1.5">
+              {onScanVersion && (
+                <button
+                  type="button"
+                  onClick={() => onScanVersion(title, selectedVer.id, true)}
+                  className="btn-outline text-xs py-1 px-2"
+                >
+                  {t('versions_scan')}
+                </button>
+              )}
+              {onDeleteVersionSegments && (selectedVer.segment_count > 0 || (selectedVer.false_positive_count ?? 0) > 0) && (
+                <button
+                  type="button"
+                  onClick={() => onDeleteVersionSegments(title, selectedVer.id)}
+                  className="btn-danger text-xs py-1 px-2"
+                >
+                  {t('versions_delete_segments')}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+        {failed && <p className="text-sm text-red-400">{t('title_segs_load_error')}</p>}
+        {!failed && segs === null && <p className="text-xs text-muted" role="status">{t('segs_loading')}</p>}
+        {visibleSegs?.length === 0 && <p className="text-xs text-muted">{multi ? t('versions_segs_empty') : t('title_segs_empty')}</p>}
+        {shownSegs?.map(seg => (
+          <SegmentRow key={seg.id} seg={seg} onPreview={setPreviewSeg} onChange={patch} onDeleted={drop} />
+        ))}
+        {onCollapse && shownSegs && shownSegs.length >= 6 && (
+          <div className="pt-2 flex items-center justify-end gap-2 border-t border-hayaa-border/50">
+            {onScrollToTop && (
+              <button
+                type="button"
+                onClick={onScrollToTop}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-hayaa-border text-xs text-gray-300 hover:text-white hover:bg-white/5 transition-colors"
+              >
+                <ArrowUp size={13} aria-hidden="true" />
+                <span>{t('title_segs_back_to_top')}</span>
+              </button>
+            )}
             <button
-              key={tier}
               type="button"
-              onClick={() => setTierFilter(cur => (cur === tier ? 'all' : tier))}
-              aria-pressed={tierFilter === tier}
-              className={`text-xs px-2.5 py-0.5 rounded-full border transition-colors ${tierChipClass(tier, tierFilter === tier)}`}
+              onClick={onCollapse}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md border border-hayaa-gold/40 bg-hayaa-gold/10 text-xs font-medium text-hayaa-gold hover:bg-hayaa-gold/20 transition-colors"
             >
-              {t(TIER_LABEL_KEY[tier])} <span className="tabular-nums opacity-80">{tierCounts[tier]}</span>
+              <ChevronUp size={13} aria-hidden="true" />
+              <span>{t('title_segs_collapse_title', { name: displayName })}</span>
             </button>
-          ))}
-        </div>
-      )}
-      {shownSegs?.map(seg => (
-        <SegmentRow key={seg.id} seg={seg} onPreview={setPreviewSeg} onChange={patch} onDeleted={drop} />
-      ))}
+          </div>
+        )}
+      </div>
       {previewSeg && (
         <Modal
           title={t('segs_preview_title')}

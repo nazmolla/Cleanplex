@@ -1080,6 +1080,10 @@ export const en = {
   segs_preview_subtitle: 'clip includes 5s either side',
   title_segs_load_error: 'Could not load segments. Collapse and expand the row to retry.',
   title_segs_empty: 'No segments for this title.',
+  title_segs_collapse: 'Collapse',
+  title_segs_collapse_title: 'Collapse {name}',
+  title_segs_back_to_top: 'Top',
+  title_segs_back_to_top_aria: 'Jump to top of {name}',
 
   // Markers & model
   unknown_show: 'Unknown Show',
