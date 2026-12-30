@@ -845,6 +845,9 @@ export const en = {
 
   // Hover & thumbnail & player
   hover_preview_aria: 'Segment preview',
+  hover_quick_play: 'Quick',
+  hover_quick_stop: 'Stop',
+  hover_quick_aria: 'Toggle quick silent loop preview',
   thumb_time_title: 'The time in the film this frame was taken from',
   thumb_time_frame: 'frame {time}',
   player_timeout: 'The preview is taking too long to render. Try again, or open the title in Plex.',
@@ -1078,7 +1081,8 @@ export const en = {
   segs_none_here: 'No segments here.',
   segs_preview_title: 'Segment preview',
   segs_preview_subtitle: 'clip includes 5s either side',
-  title_segs_load_error: 'Could not load segments. Collapse and expand the row to retry.',
+  title_segs_load_error: 'Could not load segments.',
+  title_segs_show_all: 'Show all ({count})',
   title_segs_empty: 'No segments for this title.',
   title_segs_collapse: 'Collapse',
   title_segs_collapse_title: 'Collapse {name}',

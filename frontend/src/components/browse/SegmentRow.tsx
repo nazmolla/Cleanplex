@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { AlertTriangle, Play, Tv2, SkipForward, Trash2 } from 'lucide-react'
+import { AlertTriangle, Film, Play, Square, Tv2, SkipForward, Trash2 } from 'lucide-react'
 import { api } from '../../api/client'
 import HoverPreview from '../HoverPreview'
 import ThumbnailTime from '../ThumbnailTime'
@@ -30,6 +30,7 @@ export default function SegmentRow({ seg, onPreview, onChange, onDeleted }: Prop
   const { t, formatDate } = useT()
   const [jumping, setJumping] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [looping, setLooping] = useState(false)
 
   const jump = async () => {
     setJumping(true)
@@ -59,22 +60,41 @@ export default function SegmentRow({ seg, onPreview, onChange, onDeleted }: Prop
 
   return (
     <div className={`flex flex-col sm:flex-row bg-hayaa-card border rounded-xl overflow-hidden ${seg.false_positive ? 'border-amber-400/30' : 'border-hayaa-border'}`}>
-      <button onClick={() => onPreview(seg)} aria-label={t('seg_play_aria', { time: msToTimecode(seg.start_ms) })} title={t('seg_play_title')} className="group block w-full sm:w-60 flex-shrink-0">
-        <HoverPreview src={seg.hover_url} fit="contain" className={`aspect-video bg-black ${seg.false_positive ? '[&_img]:brightness-50 [&_video]:brightness-50' : ''}`}>
-          {seg.has_thumbnail ? (
-            <SafeImg src={seg.thumbnail_url} alt={t('analytics_flagged_frame')} fit="contain" iconSize={24} className="w-full h-full bg-black" />
-          ) : (
-            <div className="w-full h-full flex items-center justify-center text-faint"><AlertTriangle size={24} /></div>
-          )}
-          <div className="absolute bottom-1 start-1 bg-black/70 text-xs text-gray-200 px-1.5 py-0.5 rounded">
-            {Math.round(seg.confidence * 100)}%
-          </div>
-          <ThumbnailTime ms={seg.thumbnail_ms} />
-          <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity pointer-events-none">
-            <span className="rounded-full bg-black/60 p-2.5 text-white"><Play size={18} /></span>
-          </div>
-        </HoverPreview>
-      </button>
+      <div className="relative w-full sm:w-60 flex-shrink-0">
+        <button type="button" onClick={() => onPreview(seg)} aria-label={t('seg_play_aria', { time: msToTimecode(seg.start_ms) })} title={t('seg_play_title')} className="group block w-full text-start">
+          <HoverPreview src={seg.hover_url} playing={looping} fit="contain" className={`aspect-video bg-black ${seg.false_positive ? '[&_img]:brightness-50 [&_video]:brightness-50' : ''}`}>
+            {seg.has_thumbnail ? (
+              <SafeImg src={seg.thumbnail_url} alt={t('analytics_flagged_frame')} fit="contain" iconSize={24} className="w-full h-full bg-black" />
+            ) : (
+              <div className="w-full h-full flex items-center justify-center text-faint"><AlertTriangle size={24} /></div>
+            )}
+            <div className="absolute bottom-1 start-1 bg-black/70 text-xs text-gray-200 px-1.5 py-0.5 rounded">
+              {Math.round(seg.confidence * 100)}%
+            </div>
+            <ThumbnailTime ms={seg.thumbnail_ms} />
+            <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity pointer-events-none">
+              <span className="rounded-full bg-black/60 p-2.5 text-white"><Play size={18} /></span>
+            </div>
+          </HoverPreview>
+        </button>
+        {seg.hover_url && (
+          <button
+            type="button"
+            onClick={() => setLooping(v => !v)}
+            aria-pressed={looping}
+            aria-label={t('hover_quick_aria')}
+            title={looping ? t('hover_quick_stop') : t('hover_quick_play')}
+            className={`absolute bottom-1.5 end-1.5 z-10 inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium border backdrop-blur-sm transition-colors ${
+              looping
+                ? 'bg-hayaa-gold text-black border-hayaa-gold shadow'
+                : 'bg-black/75 text-gray-100 border-white/20 hover:bg-black/90'
+            }`}
+          >
+            {looping ? <Square size={10} className="fill-current" aria-hidden="true" /> : <Film size={12} aria-hidden="true" />}
+            <span>{looping ? t('hover_quick_stop') : t('hover_quick_play')}</span>
+          </button>
+        )}
+      </div>
       <div className="flex-1 min-w-0 p-3 flex flex-col sm:flex-row sm:items-center gap-3">
         <div className="flex-1 min-w-0 space-y-1.5">
           <div className="flex flex-wrap items-center gap-1.5">

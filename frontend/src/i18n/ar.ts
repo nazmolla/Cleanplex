@@ -839,6 +839,9 @@ export const ar: DictionarySchema<typeof en> = {
 
   // Hover & thumbnail & player
   hover_preview_aria: 'معاينة المقطع',
+  hover_quick_play: 'سريع',
+  hover_quick_stop: 'إيقاف',
+  hover_quick_aria: 'تبديل المعاينة السريعة الصامتة',
   thumb_time_title: 'توقيت هذا الإطار في الفيلم',
   thumb_time_frame: 'الإطار {time}',
   player_timeout: 'يستغرق تجهيز المعاينة وقتًا طويلًا. حاول مجددًا، أو افتح العنوان في Plex.',
@@ -1072,7 +1075,8 @@ export const ar: DictionarySchema<typeof en> = {
   segs_none_here: 'لا توجد مقاطع هنا.',
   segs_preview_title: 'معاينة المقطع',
   segs_preview_subtitle: 'يشمل المقطع 5 ثوانٍ قبل البداية وبعد النهاية',
-  title_segs_load_error: 'تعذّر تحميل المقاطع. اطوِ الصف ثم افتحه للمحاولة مجددًا.',
+  title_segs_load_error: 'تعذّر تحميل المقاطع.',
+  title_segs_show_all: 'عرض الكل ({count})',
   title_segs_empty: 'لا توجد مقاطع لهذا العنوان.',
   title_segs_collapse: 'طي',
   title_segs_collapse_title: 'طي {name}',

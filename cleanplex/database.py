@@ -1209,13 +1209,21 @@ FP_VERIFIER = 2
 FP_COMMUNITY = 3
 _ACTIVE = "COALESCE(false_positive, 0) = 0"
 _ACTIVE_S = "COALESCE(s.false_positive, 0) = 0"
+# Columns returned for listing/playback queries — intentionally omits the large
+# Gen 4 `label_timeline` JSON blob (which is only needed by label rebucketing).
+_SEGMENT_LIST_COLS = (
+    "id, plex_guid, title, start_ms, end_ms, confidence, labels, "
+    "thumbnail_path, created_at, thumbnail_ms, refined_at, category, "
+    "severity, action, channel, source, language, detector, "
+    "false_positive, hover_status, hayaa_claim_id, version_id"
+)
 
 async def get_segments_for_guid(plex_guid: str, include_false_positives: bool = False) -> list[dict]:
     """Return a title's segments by start time; marked false positives only if asked."""
     where = "plex_guid=?" if include_false_positives else f"plex_guid=? AND {_ACTIVE}"
     async with get_connection() as conn:
         rows = await conn.execute_fetchall(
-            f"SELECT * FROM segments WHERE {where} ORDER BY start_ms", (plex_guid,)
+            f"SELECT {_SEGMENT_LIST_COLS} FROM segments WHERE {where} ORDER BY start_ms", (plex_guid,)
         )
         return [dict(r) for r in rows]
 
@@ -1225,7 +1233,7 @@ async def get_segments_for_version(version_id: int, include_false_positives: boo
     where = "version_id=?" if include_false_positives else f"version_id=? AND {_ACTIVE}"
     async with get_connection() as conn:
         rows = await conn.execute_fetchall(
-            f"SELECT * FROM segments WHERE {where} ORDER BY start_ms", (version_id,)
+            f"SELECT {_SEGMENT_LIST_COLS} FROM segments WHERE {where} ORDER BY start_ms", (version_id,)
         )
         return [dict(r) for r in rows]
 
@@ -1240,7 +1248,7 @@ async def get_segments_for_versions(version_ids: list[int], include_false_positi
         for i in range(0, len(version_ids), 500):
             chunk = version_ids[i:i + 500]
             rows += await conn.execute_fetchall(
-                f"SELECT * FROM segments WHERE version_id IN ({','.join('?' * len(chunk))}){active} "
+                f"SELECT {_SEGMENT_LIST_COLS} FROM segments WHERE version_id IN ({','.join('?' * len(chunk))}){active} "
                 "ORDER BY version_id, start_ms",
                 chunk,
             )
@@ -1248,16 +1256,19 @@ async def get_segments_for_versions(version_ids: list[int], include_false_positi
 
 
 async def get_segments_for_guids(plex_guids: list[str], include_false_positives: bool = False) -> list[dict]:
-    """Return all segments for multiple guids in a single query, ordered by plex_guid, start_ms."""
+    """Return all segments for multiple guids, ordered by plex_guid, start_ms."""
     if not plex_guids:
         return []
     active = "" if include_false_positives else f" AND {_ACTIVE}"
     async with get_connection() as conn:
-        placeholders = ",".join("?" * len(plex_guids))
-        rows = await conn.execute_fetchall(
-            f"SELECT * FROM segments WHERE plex_guid IN ({placeholders}){active} ORDER BY plex_guid, start_ms",
-            plex_guids,
-        )
+        rows: list = []
+        for i in range(0, len(plex_guids), 500):
+            chunk = plex_guids[i:i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            rows += await conn.execute_fetchall(
+                f"SELECT {_SEGMENT_LIST_COLS} FROM segments WHERE plex_guid IN ({placeholders}){active} ORDER BY plex_guid, start_ms",
+                chunk,
+            )
         return [dict(r) for r in rows]
 
 
@@ -1272,7 +1283,7 @@ async def get_segments_for_guid_with_setting(
     # Review lists: marked false positives are included so they can be undone.
     async with get_connection() as conn:
         rows = await conn.execute_fetchall(
-            "SELECT * FROM segments WHERE plex_guid=? ORDER BY start_ms", (plex_guid,)
+            f"SELECT {_SEGMENT_LIST_COLS} FROM segments WHERE plex_guid=? ORDER BY start_ms", (plex_guid,)
         )
         row = await (
             await conn.execute("SELECT value FROM settings WHERE key=?", (setting_key,))
@@ -1290,7 +1301,7 @@ async def get_segments_for_guids_with_setting(
         for i in range(0, len(plex_guids), 500):  # chunked: SQLite's variable limit
             chunk = plex_guids[i:i + 500]
             rows += await conn.execute_fetchall(
-                f"SELECT * FROM segments WHERE plex_guid IN ({','.join('?' * len(chunk))}) ORDER BY plex_guid, start_ms",
+                f"SELECT {_SEGMENT_LIST_COLS} FROM segments WHERE plex_guid IN ({','.join('?' * len(chunk))}) ORDER BY plex_guid, start_ms",
                 chunk,
             )
         row = await (await conn.execute("SELECT value FROM settings WHERE key=?", (setting_key,))).fetchone()

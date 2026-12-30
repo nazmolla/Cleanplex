@@ -22,6 +22,7 @@ from ... import hover_previews
 from ... import plex_summary
 from ... import scanner as scan_mod
 from ... import segment_files
+from . import thumbnails as thumbnails_route
 from ...importers._common import DETECTOR_LABELS, GEN4_LABELS
 
 _GEN4_LABEL_SET = frozenset(GEN4_LABELS)
@@ -462,6 +463,7 @@ async def get_segments_batch(data: dict):
     result = []
     for seg in segments:
         labels = _filter_display_labels(seg, enabled_labels)
+        thumbnails_route.prime_thumbnail_cache(seg["id"], seg.get("thumbnail_path"))
         result.append({
             "id": seg["id"],
             "plex_guid": seg["plex_guid"],
@@ -527,6 +529,7 @@ async def get_segments_for_title(plex_guid: str, version_id: int | None = None):
     result = []
     for seg in segments:
         labels = _filter_display_labels(seg, enabled_labels)
+        thumbnails_route.prime_thumbnail_cache(seg["id"], seg.get("thumbnail_path"))
         result.append({
             "id": seg["id"],
             "plex_guid": seg["plex_guid"],
@@ -626,13 +629,13 @@ PREVIEW_MAX_MS = 10 * 60 * 1000
 # Rendered clips are cached so replays, seeks and Safari's range requests are
 # served from disk. Bounded by count; the oldest clips are deleted first.
 PREVIEWS_DIR: Path = Path.home() / ".cleanplex" / "previews"
-PREVIEW_CACHE_FILES = 50
+PREVIEW_CACHE_FILES = 150
 # One render per clip at a time: Safari opens several requests for one <video>.
 # Entries are removed once nobody is waiting, so the dict does not grow.
 _preview_locks: dict[str, asyncio.Lock] = {}
-# At most this many clips render at once. Each is a full ffmpeg transcode, so a burst of
-# clicks otherwise runs them all side by side, each several times slower (#189).
-PREVIEW_MAX_RENDERS = 2
+# At most this many clips render at once. Stream-copy clips take <0.4s and minimal CPU;
+# transcode fallbacks are still bounded so bursts don't saturate the host (#189).
+PREVIEW_MAX_RENDERS = 3
 _render_slots: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
 
 
@@ -697,13 +700,21 @@ def _prune_preview_cache(keep: Path) -> None:
             old.unlink(missing_ok=True)
 
 
+def _browser_supports_hevc(user_agent: str) -> bool:
+    """True for Safari (macOS/iOS/iPadOS) and Chromium on Apple Silicon / Edge, where hvc1 MP4 plays natively."""
+    ua = (user_agent or "").lower()
+    if "firefox" in ua:
+        return False
+    return any(tok in ua for tok in ("safari", "iphone", "ipad", "macintosh", "edg/"))
+
+
 @router.get("/segments/{segment_id}/preview")
-async def preview_segment(segment_id: int):
+async def preview_segment(segment_id: int, request: Request):
     """Serve a browser-playable MP4 clip of the segment plus PREVIEW_PAD_MS either side.
 
     The clip timeline starts at 0, i.e. at segment start minus the padding. It is
-    rendered once and served as a file, so byte-range requests work (Safari will
-    not play a video without them).
+    rendered once (instant stream-copy when source codec is browser-playable, else fast
+    hardware transcode) and served as a file, so byte-range requests work on Safari.
     """
     seg, file_path, part_files = await _segment_source(segment_id)
     # Segment times run across all parts of a multi-part title (#188): cut from the right part.
@@ -712,9 +723,11 @@ async def preview_segment(segment_id: int):
     )
     start_ms = max(seg_start_ms - PREVIEW_PAD_MS, 0)
     duration_ms = min(seg_start_ms + seg_duration_ms + PREVIEW_PAD_MS - start_ms, PREVIEW_MAX_MS)
-    # The source's mtime is in the key so a replaced file is never served stale.
+    allow_hevc = _browser_supports_hevc(request.headers.get("user-agent", ""))
+    # The source's mtime and codec profile are in the key so a replaced file or incompatible codec is never served stale.
     mtime = int(os.stat(file_path).st_mtime)
-    key = f"{segment_id}_{start_ms}_{duration_ms}_{mtime}"
+    codec_tag = "hevc" if allow_hevc else "avc"
+    key = f"{segment_id}_{start_ms}_{duration_ms}_{mtime}_{codec_tag}"
     clip = PREVIEWS_DIR / f"{key}.mp4"
 
     if not clip.is_file():
@@ -724,7 +737,9 @@ async def preview_segment(segment_id: int):
                 if not clip.is_file():
                     PREVIEWS_DIR.mkdir(parents=True, exist_ok=True)
                     async with _render_semaphore():
-                        rendered = await frame_extractor.render_clip(file_path, start_ms, duration_ms, clip)
+                        rendered = await frame_extractor.render_clip(
+                            file_path, start_ms, duration_ms, clip, allow_hevc_copy=allow_hevc,
+                        )
                     if not rendered:
                         raise HTTPException(status_code=502, detail="Could not render a preview of this segment")
                     _prune_preview_cache(keep=clip)

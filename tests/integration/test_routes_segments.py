@@ -237,7 +237,7 @@ def fake_render(tmp_path, monkeypatch):
     monkeypatch.setattr(seg_routes, "PREVIEWS_DIR", tmp_path / "previews")
     state = SimpleNamespace(calls=[], ok=True)
 
-    async def render(path, start_ms, duration_ms, out_path):
+    async def render(path, start_ms, duration_ms, out_path, **_kwargs):
         state.calls.append((path, start_ms, duration_ms))
         await asyncio.sleep(0.05)  # long enough for concurrent requests to overlap
         if state.ok:
@@ -299,7 +299,7 @@ async def test_preview_renders_are_capped_so_a_burst_of_clicks_does_not_thrash(h
     monkeypatch.setattr(seg_routes, "PREVIEWS_DIR", tmp_path / "previews")
     running = peak = 0
 
-    async def render(path, start_ms, duration_ms, out_path):
+    async def render(path, start_ms, duration_ms, out_path, **_kwargs):
         nonlocal running, peak
         running += 1
         peak = max(peak, running)

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ArrowUp, ChevronUp } from 'lucide-react'
+import { ArrowUp, ChevronUp, RotateCw } from 'lucide-react'
 import { api } from '../../api/client'
 import Modal from '../Modal'
 import SegmentPlayer from '../SegmentPlayer'
@@ -23,6 +23,10 @@ interface Props {
   onDeleteVersionSegments?: (t: Title, versionId: number) => void
 }
 
+// Render rows in pages so expanding a title with hundreds of Gen 4 segments does not
+// saturate mobile Safari's connection pool or DOM with hundreds of image requests at once.
+const PAGE = 40
+
 /**
  * A title's segments shown inline under its Browse row when the row is expanded (#209).
  * When a title has multiple versions (#233), lists each version and scopes segments & actions
@@ -35,6 +39,8 @@ export default function TitleSegments({
   const { t } = useT()
   const [segs, setSegs] = useState<Segment[] | null>(null)
   const [failed, setFailed] = useState(false)
+  const [retryNonce, setRetryNonce] = useState(0)
+  const [visibleCount, setVisibleCount] = useState(PAGE)
   const [previewSeg, setPreviewSeg] = useState<Segment | null>(null)
   const [tierFilter, setTierFilter] = useState<string>('all')
   const versions = title.versions ?? []
@@ -52,15 +58,43 @@ export default function TitleSegments({
   const versionCountKey = versions.map(v => `${v.id}:${v.segment_count}:${v.false_positive_count ?? 0}`).join(',')
   const countKey = `${title.segment_count}:${title.false_positive_count ?? 0}:${versionCountKey}`
 
-  // Reload when the counts move; a reply for an older key is dropped so it cannot overwrite a newer one.
+  // Reset pagination when switching title, version, or tier filter.
   useEffect(() => {
+    setVisibleCount(PAGE)
+  }, [title.plex_guid, activeVersionId, tierFilter])
+
+  // Reload when the counts move; automatically retry once on transient failure and abort on collapse.
+  useEffect(() => {
+    const controller = new AbortController()
     let cancelled = false
     setFailed(false)
-    api.post<{ segments: Segment[] }>('/api/titles/segments/batch', { guids: [title.plex_guid] })
-      .then(d => { if (!cancelled) setSegs(d.segments) })
-      .catch(() => { if (!cancelled) setFailed(true) })
-    return () => { cancelled = true }
-  }, [title.plex_guid, countKey])
+    const load = async () => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const d = await api.post<{ segments: Segment[] }>(
+            '/api/titles/segments/batch',
+            { guids: [title.plex_guid] },
+            { signal: controller.signal },
+          )
+          if (!cancelled) setSegs(d.segments)
+          return
+        } catch {
+          if (cancelled || controller.signal.aborted) return
+          if (attempt === 0) {
+            await new Promise(resolve => setTimeout(resolve, 350))
+            if (cancelled || controller.signal.aborted) return
+          } else {
+            setFailed(true)
+          }
+        }
+      }
+    }
+    load()
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [title.plex_guid, countKey, retryNonce])
 
   const patch = (seg: Segment) => { setSegs(prev => prev?.map(x => (x.id === seg.id ? seg : x)) ?? null); onChanged(title) }
   const drop = (seg: Segment) => { setSegs(prev => prev?.filter(x => x.id !== seg.id) ?? null); onChanged(title) }
@@ -81,6 +115,8 @@ export default function TitleSegments({
   const shownSegs = visibleSegs && tierFilter !== 'all'
     ? visibleSegs.filter(s => (s.severity || 'high').toLowerCase() === tierFilter)
     : visibleSegs
+  const pagedSegs = shownSegs ? shownSegs.slice(0, visibleCount) : null
+  const remainingSegs = shownSegs ? Math.max(0, shownSegs.length - visibleCount) : 0
 
   const displayName = titleLabel || title.title
   const showStickyBar = Boolean(visibleSegs && visibleSegs.length > 0 && (onCollapse || distinctTiers > 1))
@@ -204,13 +240,43 @@ export default function TitleSegments({
             </div>
           </div>
         )}
-        {failed && <p className="text-sm text-red-400">{t('title_segs_load_error')}</p>}
+        {failed && (
+          <div className="flex flex-wrap items-center gap-2 text-sm text-red-400">
+            <span>{t('title_segs_load_error')}</span>
+            <button
+              type="button"
+              onClick={() => { setSegs(null); setRetryNonce(n => n + 1) }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-red-400/40 bg-red-400/10 text-xs font-medium text-red-200 hover:bg-red-400/20 transition-colors"
+            >
+              <RotateCw size={12} aria-hidden="true" />
+              <span>{t('common_retry')}</span>
+            </button>
+          </div>
+        )}
         {!failed && segs === null && <p className="text-xs text-muted" role="status">{t('segs_loading')}</p>}
         {visibleSegs?.length === 0 && <p className="text-xs text-muted">{multi ? t('versions_segs_empty') : t('title_segs_empty')}</p>}
-        {shownSegs?.map(seg => (
+        {pagedSegs?.map(seg => (
           <SegmentRow key={seg.id} seg={seg} onPreview={setPreviewSeg} onChange={patch} onDeleted={drop} />
         ))}
-        {onCollapse && shownSegs && shownSegs.length >= 6 && (
+        {remainingSegs > 0 && shownSegs && (
+          <div className="pt-1 flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => setVisibleCount(c => c + PAGE)}
+              className="btn-outline text-xs"
+            >
+              {t('browse_show_more', { count: remainingSegs })}
+            </button>
+            <button
+              type="button"
+              onClick={() => setVisibleCount(shownSegs.length)}
+              className="btn-outline text-xs text-gray-300"
+            >
+              {t('title_segs_show_all', { count: shownSegs.length })}
+            </button>
+          </div>
+        )}
+        {onCollapse && pagedSegs && pagedSegs.length >= 6 && (
           <div className="pt-2 flex items-center justify-end gap-2 border-t border-hayaa-border/50">
             {onScrollToTop && (
               <button

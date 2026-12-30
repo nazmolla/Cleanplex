@@ -126,7 +126,7 @@ describe('Browse levels (#207, #208)', () => {
     renderAt('/browse?lib=lib1')
     const name = await screen.findByTitle('Show segments of Movie A')
     fireEvent.click(name)
-    await waitFor(() => expect(mockApi.post).toHaveBeenCalledWith('/api/titles/segments/batch', { guids: ['g1'] }))
+    await waitFor(() => expect(mockApi.post).toHaveBeenCalledWith('/api/titles/segments/batch', { guids: ['g1'] }, expect.objectContaining({ signal: expect.any(AbortSignal) })))
     expect(name).toHaveAttribute('aria-expanded', 'true')
     expect(screen.getByRole('tab', { name: 'Titles' })).toHaveAttribute('aria-selected', 'true')
   })
@@ -349,7 +349,7 @@ describe('Browse actions (#207)', () => {
 describe('Browse segments view (#207, #208)', () => {
   it('lists the segments of the matching titles at library level as rows', async () => {
     renderAt('/browse?lib=lib1&view=segments')
-    await waitFor(() => expect(mockApi.post).toHaveBeenCalledWith('/api/titles/segments/batch', { guids: ['g1'] }))
+    await waitFor(() => expect(mockApi.post).toHaveBeenCalledWith('/api/titles/segments/batch', { guids: ['g1'] }, expect.objectContaining({ signal: expect.any(AbortSignal) })))
     expect(await screen.findByText('2 segments in 1 title')).toBeInTheDocument()
     expect(screen.getAllByRole('button', { name: /^Play segment/ })).toHaveLength(2)
 

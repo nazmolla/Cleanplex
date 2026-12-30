@@ -11,6 +11,16 @@ router = APIRouter(prefix="/api/thumbnails", tags=["thumbnails"])
 # changes, so we cache segment_id → path forever (process lifetime).
 # A missing/deleted file still returns 404 via the is_file() check.
 _thumbnail_path_cache: dict[int, str] = {}
+_THUMB_CACHE_MAX = 50_000
+
+
+def prime_thumbnail_cache(segment_id: int, thumb_path: str | None) -> None:
+    """Populate the in-memory thumbnail path cache when segment lists are returned, avoiding per-image DB hits."""
+    if not thumb_path:
+        return
+    if len(_thumbnail_path_cache) >= _THUMB_CACHE_MAX:
+        _thumbnail_path_cache.clear()
+    _thumbnail_path_cache[segment_id] = thumb_path
 
 # Thumbnails are immutable: cache them in the browser for 1 year.
 _THUMB_CACHE_HEADER = "public, max-age=31536000, immutable"

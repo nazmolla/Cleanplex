@@ -58,7 +58,7 @@ export const api = {
   mediaProblem,
   get: <T>(path: string, options?: RequestOptions) => request<T>('GET', path, undefined, options),
   put: <T>(path: string, body: unknown) => request<T>('PUT', path, body),
-  post: <T>(path: string, body?: unknown) => request<T>('POST', path, body),
+  post: <T>(path: string, body?: unknown, options?: RequestOptions) => request<T>('POST', path, body, options),
   patch: <T>(path: string, body: unknown) => request<T>('PATCH', path, body),
   delete: <T>(path: string) => request<T>('DELETE', path),
 }
