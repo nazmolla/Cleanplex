@@ -12,9 +12,11 @@ from ...importers._common import (
     GEN4_CONTEXT_LABELS as _GEN4_CONTEXT_LABELS,
     GEN4_LABELS as _GEN4_LABELS,
     LEGACY_DETECTOR_LABELS as _LEGACY_DETECTOR_LABELS,
+    MODESTY_LABELS as _MODESTY_LABELS,
     VALID_LABEL_TIERS as _VALID_LABEL_TIERS,
     effective_label_severities,
 )
+from ... import gen4_detector as _gen4_mod
 import cleanplex.plex_client as plex_mod
 from ... import scanner as scan_mod
 from .segments import _invalidate_scan_labels_cache
@@ -62,6 +64,8 @@ class SettingsPayload(BaseModel):
     # Gen 4 unified scanner settings & editable 4-bucket label severity table.
     scanner_engine: Literal["legacy", "gen4"] | None = None
     gen4_model_path: str | None = None
+    gen4_auto_download: Literal["0", "1"] | None = None
+    hayaa_conflict_bypass: Literal["0", "1"] | None = None
     gen4_enter_threshold: str | None = Field(None, pattern=r"^(0(\.\d+)?|1(\.0+)?)$")
     gen4_hold_threshold: str | None = Field(None, pattern=r"^(0(\.\d+)?|1(\.0+)?)$")
     gen4_same_tier_gap_s: str | None = Field(None, pattern=r"^([0-9]|[1-2][0-9]|30)$")
@@ -259,10 +263,18 @@ async def get_detector_labels():
     """Return known detector labels along with live and default label -> severity tier mappings."""
     overrides = await db.get_label_severity_overrides()
     engine = (await db.get_setting("scanner_engine", "legacy") or "legacy").strip().lower()
+    model_path = await db.get_setting("gen4_model_path", "") or ""
+    flavor = _gen4_mod.inspect_checkpoint_flavor(model_path)
+    # Show the 14 public Modesty labels when running the public Modesty checkpoint;
+    # keep all 55 fine labels when the fine-tuned teacher checkpoint is present (or default/tests).
+    active_gen4 = list(_MODESTY_LABELS) if flavor == "modesty" else list(_GEN4_LABELS)
     return {
         "labels": DETECTOR_LABELS,
         "legacy_labels": list(_LEGACY_DETECTOR_LABELS),
-        "gen4_labels": list(_GEN4_LABELS),
+        "modesty_labels": list(_MODESTY_LABELS),
+        "gen4_labels": active_gen4,
+        "gen4_fine_labels": list(_GEN4_LABELS),
+        "gen4_model_flavor": flavor,
         "context_labels": sorted(_GEN4_CONTEXT_LABELS),
         "scanner_engine": engine,
         "severities": effective_label_severities(overrides),

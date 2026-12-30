@@ -132,13 +132,119 @@ GEN4_CODE_TO_LABEL: dict[str, str] = {
     "gr": "THREE_OR_MORE",
 }
 GEN4_LABELS = tuple(GEN4_CODE_TO_LABEL.values())
+GEN4_FINE_LABELS = GEN4_LABELS
 GEN4_CONTEXT_LABELS = frozenset({
     "WOMAN_ON_TOP", "MAN_ON_TOP", "FROM_BEHIND", "STANDING_OR_SIDE",
     "MAN_AND_WOMAN", "WOMEN_ONLY", "MEN_ONLY", "THREE_OR_MORE",
 })
 
-# Combined detector label vocabulary (legacy NudeNet + legacy actions + Gen 4) accepted by API validation.
-DETECTOR_LABELS = LEGACY_DETECTOR_LABELS + ACTION_LABELS + (GORE,) + GEN4_LABELS
+# Public Gen 4 Modesty vocabulary (14 clean, clinical family-filtering buckets).
+# Strictly disjoint from both legacy BODY_LABELS/ACTION_LABELS and private 55-label GEN4_LABELS.
+MODESTY_LABELS = (
+    # High (3)
+    "EXPLICIT_SEXUAL_CONTENT",
+    "EXPOSED_GENITALIA",
+    "EXPOSED_FEMALE_BREASTS",
+    # Medium (2)
+    "IMPLIED_SEXUAL_ACTIVITY",
+    "HIDDEN_NUDITY_OR_UNDRESSING",
+    # Low (6)
+    "BARE_BUTTOCKS",
+    "LINGERIE_OR_UNDERWEAR",
+    "SWIMWEAR",
+    "REVEALING_CLEAVAGE",
+    "ROMANTIC_KISSING",
+    "SUGGESTIVE_TOUCHING",
+    # Minimal (3)
+    "BARE_MALE_CHEST",
+    "MENS_UNDERWEAR",
+    "BARE_LEGS_OR_FEET",
+)
+
+# Deterministic parent projection from private 55-label Gen 4 -> 14 public Modesty buckets.
+# Context-only Gen 4 tags (positions/people) intentionally have no Modesty bucket.
+GEN4_TO_MODESTY: dict[str, str] = {
+    # High -> EXPLICIT_SEXUAL_CONTENT
+    "PENIS_IN_PUSSY_VISIBLE": "EXPLICIT_SEXUAL_CONTENT",
+    "PENIS_IN_ANUS_VISIBLE": "EXPLICIT_SEXUAL_CONTENT",
+    "BLOWJOB": "EXPLICIT_SEXUAL_CONTENT",
+    "HAND_ON_PENIS": "EXPLICIT_SEXUAL_CONTENT",
+    "LICKING_PUSSY": "EXPLICIT_SEXUAL_CONTENT",
+    "FINGERING_PUSSY": "EXPLICIT_SEXUAL_CONTENT",
+    "FINGERING_ANUS": "EXPLICIT_SEXUAL_CONTENT",
+    "LICKING_ANUS": "EXPLICIT_SEXUAL_CONTENT",
+    "WOMAN_MASTURBATING": "EXPLICIT_SEXUAL_CONTENT",
+    "MAN_MASTURBATING": "EXPLICIT_SEXUAL_CONTENT",
+    "SEX_TOY_IN_USE": "EXPLICIT_SEXUAL_CONTENT",
+    "SEX_NAKED_GENITALS_HIDDEN": "EXPLICIT_SEXUAL_CONTENT",
+    "SUCKING_OR_LICKING_BREASTS": "EXPLICIT_SEXUAL_CONTENT",
+    "HAND_ON_BARE_BREAST": "EXPLICIT_SEXUAL_CONTENT",
+    # High -> EXPOSED_GENITALIA
+    "PUSSY_VISIBLE": "EXPOSED_GENITALIA",
+    "PENIS_VISIBLE": "EXPOSED_GENITALIA",
+    "ANUS_VISIBLE": "EXPOSED_GENITALIA",
+    # High -> EXPOSED_FEMALE_BREASTS
+    "FEMALE_BREASTS_BARE": "EXPOSED_FEMALE_BREASTS",
+    "FEMALE_NIPPLE_SHOWING": "EXPOSED_FEMALE_BREASTS",
+    # Medium -> IMPLIED_SEXUAL_ACTIVITY
+    "SEX_WITH_CLOTHES_ON": "IMPLIED_SEXUAL_ACTIVITY",
+    "SEX_UNDER_COVERS": "IMPLIED_SEXUAL_ACTIVITY",
+    "GRINDING_WITH_CLOTHES_ON": "IMPLIED_SEXUAL_ACTIVITY",
+    "RUBBING_PUSSY_OVER_CLOTHES": "IMPLIED_SEXUAL_ACTIVITY",
+    # Medium -> HIDDEN_NUDITY_OR_UNDRESSING
+    "WOMAN_NAKED_PARTS_HIDDEN": "HIDDEN_NUDITY_OR_UNDRESSING",
+    "MAN_NAKED_PARTS_HIDDEN": "HIDDEN_NUDITY_OR_UNDRESSING",
+    "PUBIC_HAIR_ONLY": "HIDDEN_NUDITY_OR_UNDRESSING",
+    "IN_BED_TOGETHER_NAKED": "HIDDEN_NUDITY_OR_UNDRESSING",
+    "STRIPTEASE_OR_LAP_DANCE": "HIDDEN_NUDITY_OR_UNDRESSING",
+    "UNDRESSING_SOMEONE_ELSE": "HIDDEN_NUDITY_OR_UNDRESSING",
+    "WOMAN_UNDRESSING": "HIDDEN_NUDITY_OR_UNDRESSING",
+    "MAN_UNDRESSING": "HIDDEN_NUDITY_OR_UNDRESSING",
+    "HAND_ON_BARE_BUTTOCKS": "HIDDEN_NUDITY_OR_UNDRESSING",
+    # Low
+    "BUTTOCKS_BARE": "BARE_BUTTOCKS",
+    "BRA": "LINGERIE_OR_UNDERWEAR",
+    "LINGERIE": "LINGERIE_OR_UNDERWEAR",
+    "PANTIES_OR_THONG": "LINGERIE_OR_UNDERWEAR",
+    "BIKINI_OR_SWIMSUIT": "SWIMWEAR",
+    "DEEP_CLEAVAGE": "REVEALING_CLEAVAGE",
+    "KISSING_ON_MOUTH": "ROMANTIC_KISSING",
+    "KISSING_NECK_OR_BODY": "ROMANTIC_KISSING",
+    "KISSING_OR_LICKING_MAN_CHEST": "ROMANTIC_KISSING",
+    "HAND_ON_BREAST_OVER_CLOTHES": "SUGGESTIVE_TOUCHING",
+    "HAND_ON_BUTTOCKS_OVER_CLOTHES": "SUGGESTIVE_TOUCHING",
+    # Minimal
+    "MALE_CHEST_BARE": "BARE_MALE_CHEST",
+    "UNDERWEAR_MAN": "MENS_UNDERWEAR",
+    "WOMAN_BARE_LEGS": "BARE_LEGS_OR_FEET",
+    "WOMAN_BARE_FEET": "BARE_LEGS_OR_FEET",
+}
+
+LEGACY_TO_MODESTY: dict[str, str] = {
+    "FEMALE_GENITALIA_EXPOSED": "EXPOSED_GENITALIA",
+    "MALE_GENITALIA_EXPOSED": "EXPOSED_GENITALIA",
+    "ANUS_EXPOSED": "EXPOSED_GENITALIA",
+    "FEMALE_BREAST_EXPOSED": "EXPOSED_FEMALE_BREASTS",
+    "BUTTOCKS_EXPOSED": "BARE_BUTTOCKS",
+    "FEMALE_BREAST_COVERED": "LINGERIE_OR_UNDERWEAR",
+    "FEMALE_GENITALIA_COVERED": "LINGERIE_OR_UNDERWEAR",
+    "MALE_BREAST_EXPOSED": "BARE_MALE_CHEST",
+    "FEET_EXPOSED": "BARE_LEGS_OR_FEET",
+    "SEX": "EXPLICIT_SEXUAL_CONTENT",
+    "FINGERING": "EXPLICIT_SEXUAL_CONTENT",
+    "MASTURBATION": "EXPLICIT_SEXUAL_CONTENT",
+    "ORAL_SEX": "EXPLICIT_SEXUAL_CONTENT",
+    "BREAST_FONDLING": "EXPLICIT_SEXUAL_CONTENT",
+    "SEX_CLOTHED": "IMPLIED_SEXUAL_ACTIVITY",
+    "FOREPLAY": "IMPLIED_SEXUAL_ACTIVITY",
+    "STRADDLING": "IMPLIED_SEXUAL_ACTIVITY",
+    "SEX_SCENE": "IMPLIED_SEXUAL_ACTIVITY",
+    "UNDRESSING": "HIDDEN_NUDITY_OR_UNDRESSING",
+    "KISSING": "ROMANTIC_KISSING",
+}
+
+# Combined detector label vocabulary (legacy + public Gen 4 Modesty + private Gen 4 fine).
+DETECTOR_LABELS = LEGACY_DETECTOR_LABELS + ACTION_LABELS + (GORE,) + MODESTY_LABELS + GEN4_LABELS
 # Severity of a detected label, which sets what each viewer level skips: a segment fires
 # when level + rank > 4 (SEVERITY_RANK), so level 4 skips everything, 3 low and up, 2
 # medium and up, 1 only high, 0 nothing (#126, #230). Labels not listed are minimal
@@ -156,6 +262,21 @@ LABEL_SEVERITY = {
     # Legacy SigLIP action labels
     **dict.fromkeys(ACTION_LABELS, "medium"),
     GORE: "medium",
+    # Public Gen 4 Modesty buckets (14 labels)
+    "EXPLICIT_SEXUAL_CONTENT": "high",
+    "EXPOSED_GENITALIA": "high",
+    "EXPOSED_FEMALE_BREASTS": "high",
+    "IMPLIED_SEXUAL_ACTIVITY": "medium",
+    "HIDDEN_NUDITY_OR_UNDRESSING": "medium",
+    "BARE_BUTTOCKS": "low",
+    "LINGERIE_OR_UNDERWEAR": "low",
+    "SWIMWEAR": "low",
+    "REVEALING_CLEAVAGE": "low",
+    "ROMANTIC_KISSING": "low",
+    "SUGGESTIVE_TOUCHING": "low",
+    "BARE_MALE_CHEST": "minimal",
+    "MENS_UNDERWEAR": "minimal",
+    "BARE_LEGS_OR_FEET": "minimal",
     # Gen 4 — High (explicit nudity & explicit sexual acts)
     "FEMALE_BREASTS_BARE": "high",
     "FEMALE_NIPPLE_SHOWING": "high",
@@ -228,6 +349,32 @@ def default_severity_for(label: str) -> str:
     if label in GEN4_CONTEXT_LABELS:
         return "none"
     return LABEL_SEVERITY.get(label, "minimal")
+
+
+def project_labels_to_modesty(labels: list[str] | tuple[str, ...] | str) -> list[str]:
+    """Project fine Gen 4, Modesty, or legacy labels onto unique public Modesty buckets."""
+    items = [x.strip() for x in labels.split(",") if x.strip()] if isinstance(labels, str) else list(labels)
+    modesty_set = set(MODESTY_LABELS)
+    out: list[str] = []
+    for lbl in items:
+        mapped = lbl if lbl in modesty_set else (GEN4_TO_MODESTY.get(lbl) or LEGACY_TO_MODESTY.get(lbl))
+        if mapped and mapped not in out:
+            out.append(mapped)
+    return out
+
+
+def label_granularity(labels: list[str] | tuple[str, ...] | str) -> int:
+    """Return vocabulary granularity level: 3=Gen 4 fine, 2=Modesty public, 1=legacy, 0=none."""
+    items = [x.strip() for x in labels.split(",") if x.strip()] if isinstance(labels, str) else list(labels)
+    if not items:
+        return 0
+    fine = set(GEN4_LABELS)
+    modesty = set(MODESTY_LABELS)
+    if any(lbl in fine for lbl in items):
+        return 3
+    if any(lbl in modesty for lbl in items):
+        return 2
+    return 1
 
 
 def label_level(label: str) -> str:

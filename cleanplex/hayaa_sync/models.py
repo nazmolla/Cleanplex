@@ -7,12 +7,24 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..importers._common import ALL_SEVERITIES, BODY_LABELS, CATEGORIES
+from ..importers._common import (
+    ALL_SEVERITIES,
+    BODY_LABELS,
+    CATEGORIES,
+    GEN4_LABELS,
+    MODESTY_LABELS,
+)
 
 # Segment sources that are this instance's own detections. Imported skip files never leave the
 # instance (§5.4), and pulled segments ('hayaa') are not ours to assert.
 FAMILY_OF_SOURCE: dict[str, str] = {"scanner": "nudenet", "siglip": "siglip", "subtitles": "subtitles"}
-FAMILY_CATEGORY: dict[str, str] = {"nudenet": "nudity", "siglip": "nudity", "subtitles": "language"}
+FAMILY_CATEGORY: dict[str, str] = {
+    "nudenet": "nudity",
+    "siglip": "nudity",
+    "subtitles": "language",
+    "gen4_public": "nudity",
+    "gen4_fine": "nudity",
+}
 # Same overlap tolerance Hayaa clusters with, so a local segment and a claim it supports match.
 TOLERANCE_MS = 2000
 
@@ -38,8 +50,11 @@ DISAGREE_SWITCH = 0.10
 DISAGREE_MIN_SAMPLES = 20
 AUTO_CHECK_S = 300
 
-# Body parts only: the action labels are local until Hayaa knows them.
-KNOWN_LABELS = set(BODY_LABELS)
+# Shareable Hayaa vocabulary: legacy body labels + 14 public Modesty + 55 fine Gen 4.
+# Legacy local SigLIP action labels remain local-only.
+KNOWN_LABELS = set(BODY_LABELS) | set(MODESTY_LABELS) | set(GEN4_LABELS)
+GEN4_FINE_LABEL_SET = frozenset(GEN4_LABELS)
+MODESTY_LABEL_SET = frozenset(MODESTY_LABELS)
 
 
 class PullPending(Exception):
@@ -325,7 +340,9 @@ def parse_view(view: Any, runtime_ms: int | None) -> list[HayaaClaim] | None:
             start, end = float(c["start"]), float(c["end"])
             if not 0 <= start < end or (runtime_ms and end * 1000 > runtime_ms + 1000):
                 return None
-            labels = [str(lbl) for lbl in c.get("labels") or []]
+            # Admin pulls carry full `labels` (fine or modesty); public pulls carry `modesty_labels`.
+            raw_labels = c.get("labels") or c.get("modesty_labels") or []
+            labels = [str(lbl) for lbl in raw_labels]
             if (
                 c["status"] not in ("candidate", "accepted", "disputed", "rejected")
                 or c.get("basis") not in ("machine", "human", "both")

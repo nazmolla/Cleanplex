@@ -98,9 +98,15 @@ class HayaaSyncService:
         await asyncio.sleep(0)  # let it take the lock, so the status below says running
         return await self.sync_status()
 
+    async def _gen4_sync_paused(self) -> bool:
+        return (
+            await db.get_setting("scanner_engine", "legacy") == "gen4"
+            and (await db.get_setting("hayaa_gen4_sync_enabled", "0") or "0") != "1"
+        )
+
     async def run_sync(self, manual: bool, force: bool = False) -> dict[str, Any]:
         """One sync: describe new files, push changed titles, pull consensus, apply it."""
-        if await db.get_setting("scanner_engine", "legacy") == "gen4":
+        if await self._gen4_sync_paused():
             raise hayaa.HayaaError("Hayaa sync is paused while the Gen 4 scanner is active.")
         if self._lock.locked():
             raise hayaa.HayaaError("A sync is already running")
@@ -176,7 +182,7 @@ class HayaaSyncService:
     async def auto_sync_due(self, now: float | None = None) -> bool:
         """True when automatic sync is on, linked, not paused and the interval has passed."""
         now = now if now is not None else time.time()
-        if await db.get_setting("scanner_engine", "legacy") == "gen4":
+        if await self._gen4_sync_paused():
             return False
         if await db.get_setting("hayaa_auto_sync", "0") != "1" or not hayaa.is_linked() or self.running():
             return False

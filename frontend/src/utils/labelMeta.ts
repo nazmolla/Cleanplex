@@ -58,6 +58,21 @@ export const DEFAULT_LABEL_SEVERITY: Record<string, SeverityTier> = {
   ARMPITS_COVERED: 'minimal',
   FACE_FEMALE: 'minimal',
   FACE_MALE: 'minimal',
+  // Public Gen 4 Modesty buckets (14)
+  EXPLICIT_SEXUAL_CONTENT: 'high',
+  EXPOSED_GENITALIA: 'high',
+  EXPOSED_FEMALE_BREASTS: 'high',
+  IMPLIED_SEXUAL_ACTIVITY: 'medium',
+  HIDDEN_NUDITY_OR_UNDRESSING: 'medium',
+  BARE_BUTTOCKS: 'low',
+  LINGERIE_OR_UNDERWEAR: 'low',
+  SWIMWEAR: 'low',
+  REVEALING_CLEAVAGE: 'low',
+  ROMANTIC_KISSING: 'low',
+  SUGGESTIVE_TOUCHING: 'low',
+  BARE_MALE_CHEST: 'minimal',
+  MENS_UNDERWEAR: 'minimal',
+  BARE_LEGS_OR_FEET: 'minimal',
   // Gen 4 — High
   FEMALE_BREASTS_BARE: 'high',
   FEMALE_NIPPLE_SHOWING: 'high',
@@ -120,16 +135,41 @@ export const DEFAULT_LABEL_SEVERITY: Record<string, SeverityTier> = {
   THREE_OR_MORE: 'none',
 }
 
+export const MODESTY_LABEL_SET: ReadonlySet<string> = new Set([
+  'EXPLICIT_SEXUAL_CONTENT',
+  'EXPOSED_GENITALIA',
+  'EXPOSED_FEMALE_BREASTS',
+  'IMPLIED_SEXUAL_ACTIVITY',
+  'HIDDEN_NUDITY_OR_UNDRESSING',
+  'BARE_BUTTOCKS',
+  'LINGERIE_OR_UNDERWEAR',
+  'SWIMWEAR',
+  'REVEALING_CLEAVAGE',
+  'ROMANTIC_KISSING',
+  'SUGGESTIVE_TOUCHING',
+  'BARE_MALE_CHEST',
+  'MENS_UNDERWEAR',
+  'BARE_LEGS_OR_FEET',
+])
+
 export const GEN4_LABEL_SET: ReadonlySet<string> = new Set(
   Object.keys(DEFAULT_LABEL_SEVERITY).filter(
-    k => !k.endsWith('_EXPOSED') && !k.endsWith('_COVERED') && k !== 'FACE_FEMALE' && k !== 'FACE_MALE',
+    k =>
+      !MODESTY_LABEL_SET.has(k)
+      && !k.endsWith('_EXPOSED')
+      && !k.endsWith('_COVERED')
+      && k !== 'FACE_FEMALE'
+      && k !== 'FACE_MALE',
   ),
 )
 
 export interface DetectorLabelsPayload {
   labels: string[]
   legacy_labels?: string[]
+  modesty_labels?: string[]
   gen4_labels?: string[]
+  gen4_fine_labels?: string[]
+  gen4_model_flavor?: string
   context_labels?: string[]
   scanner_engine?: string
   severities?: Record<string, string>

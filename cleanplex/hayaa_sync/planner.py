@@ -9,7 +9,9 @@ from ..importers._common import severity_for_labels
 from .models import (
     FAMILY_CATEGORY,
     FAMILY_OF_SOURCE,
+    GEN4_FINE_LABEL_SET,
     KNOWN_LABELS,
+    MODESTY_LABEL_SET,
     OBS_PER_PUSH,
     HayaaClaim,
     LedgerEntry,
@@ -23,6 +25,28 @@ from .models import (
 
 def _labels(value: str) -> list[str]:
     return [lbl for lbl in dict.fromkeys((value or "").split(",")) if lbl in KNOWN_LABELS][:8]
+
+
+def _segment_family(seg: dict[str, Any], labels: list[str]) -> str | None:
+    """Resolve the Hayaa detector family for a local segment."""
+    src = seg.get("source") or ""
+    det = (seg.get("detector") or "").strip()
+    if src == "scanner" and det.startswith("gen4"):
+        if any(lbl in GEN4_FINE_LABEL_SET for lbl in labels):
+            return "gen4_fine"
+        if any(lbl in MODESTY_LABEL_SET for lbl in labels):
+            return "gen4_public"
+        return "gen4_public" if det.startswith("gen4-modesty") else "gen4_fine"
+    return FAMILY_OF_SOURCE.get(src)
+
+
+def _detector_version_for(fam: str, seg: dict[str, Any], nudenet_detector: str) -> str:
+    det = (seg.get("detector") or "").strip()
+    if fam == "gen4_public":
+        return det if det.startswith("gen4-modesty-") else "gen4-modesty-v1"
+    if fam == "gen4_fine":
+        return det if (det == "gen4" or det.startswith("gen4-fine-")) else "gen4-fine-v11"
+    return det or nudenet_detector
 
 
 def _secs(ms: int) -> float:
@@ -75,9 +99,10 @@ class PushPlanner:
 
         machine_found = False
         for seg in segments:
-            fam = FAMILY_OF_SOURCE.get(seg.get("source") or "")
+            seg_labels = _labels(seg.get("detected_labels") or seg.get("labels") or "")
+            fam = _segment_family(seg, seg_labels)
             fp = seg.get("false_positive") or 0
-            if fam in ("nudenet", "siglip"):
+            if fam in ("nudenet", "siglip", "gen4_public", "gen4_fine"):
                 # The scan found something, even if the user or the verifier later dismissed it, so
                 # the title is not "clean"; a dismissal is expressed by the reject vote instead.
                 machine_found = True
@@ -94,11 +119,11 @@ class PushPlanner:
                     body["detector_version"] = "subtitles"
                     body["severity"] = seg.get("severity") or "high"
                 else:
-                    labels = _labels(seg.get("detected_labels") or seg.get("labels") or "")
+                    labels = seg_labels
                     if not labels:
                         continue
                     body["labels"] = labels
-                    body["detector_version"] = seg.get("detector") or nudenet_detector
+                    body["detector_version"] = _detector_version_for(fam, seg, nudenet_detector)
                     conf = float(seg.get("confidence") or 0)
                     if fam == "siglip" and conf >= 1.0:
                         conf -= 1.0  # stored SigLIP scores are offset by +1 to rank below NudeNet
@@ -112,7 +137,7 @@ class PushPlanner:
             if fp == db.FP_MARKED and (fam or seg.get("source") == "hayaa"):
                 add(obs_id("reject", title_key, cid), "reject", {"claim_id": cid})
             corrected = _labels(seg.get("corrected_labels") or "")
-            if corrected and (fam in ("nudenet", "siglip") or seg.get("source") == "hayaa"):
+            if corrected and (fam in ("nudenet", "siglip", "gen4_public", "gen4_fine") or seg.get("source") == "hayaa"):
                 add(
                     obs_id("label", title_key, cid, *sorted(corrected)),
                     "label",

@@ -479,11 +479,14 @@ DEFAULT_SETTINGS = {
     # Defaults to "legacy" so fresh installs without Gen 4 weights keep working out of the box.
     "scanner_engine": "legacy",
     "gen4_model_path": "",
+    "gen4_auto_download": "1",
     "gen4_enter_threshold": "0.45",
     "gen4_hold_threshold": "0.28",
     "gen4_same_tier_gap_s": "4",
     "gen4_dip_absorb_s": "4",
     "gen4_label_thresholds": "{}",
+    # Owner bypass: when "1", community Hayaa reject votes never hide local detections.
+    "hayaa_conflict_bypass": "0",
     # Editable per-label severity bucket overrides: JSON {LABEL: "high"|"medium"|"low"|"minimal"|"none"}.
     "label_severities": "{}",
     "nudenet_model": "320n",

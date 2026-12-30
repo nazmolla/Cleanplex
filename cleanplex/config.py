@@ -27,6 +27,7 @@ class Config:
     # Scanner backend: "legacy" (NudeNet + SigLIP + Verifier) or "gen4" (unified 1-fps dual-backbone + temporal).
     scanner_engine: str = "legacy"
     gen4_model_path: str = ""
+    gen4_auto_download: bool = True
     gen4_enter_threshold: float = 0.45
     gen4_hold_threshold: float = 0.28
     gen4_same_tier_gap_s: int = 4
@@ -120,6 +121,7 @@ class Config:
             siglip_label_thresholds=_thresholds(s.get("siglip_label_thresholds", "{}")),
             scanner_engine=s.get("scanner_engine", "legacy") or "legacy",
             gen4_model_path=s.get("gen4_model_path", ""),
+            gen4_auto_download=s.get("gen4_auto_download", "1") != "0",
             gen4_enter_threshold=float(s.get("gen4_enter_threshold", "0.45")),
             gen4_hold_threshold=float(s.get("gen4_hold_threshold", "0.28")),
             gen4_same_tier_gap_s=max(0, int(s.get("gen4_same_tier_gap_s", "4"))),

@@ -1368,7 +1368,13 @@ async def _scan_parts_gen4(
     """
     import numpy as np
 
-    await asyncio.to_thread(gen4_detector.get_engine, getattr(config, "gen4_model_path", ""))
+    model_path = getattr(config, "gen4_model_path", "")
+    await gen4_detector.ensure_models_async(
+        model_path,
+        auto_download=bool(getattr(config, "gen4_auto_download", True)),
+    )
+    eng = await asyncio.to_thread(gen4_detector.get_engine, model_path)
+    det_id = getattr(eng, "detector_id", gen4_detector.DETECTOR_ID)
 
     step_ms = 1000
     frame_size = 512
@@ -1392,7 +1398,6 @@ async def _scan_parts_gen4(
     batch_jpegs: list[bytes] = []
     last_progress_event = 0.0
     part_time_offset_ms = 0
-    model_path = getattr(config, "gen4_model_path", "")
 
     async def _flush_batch() -> None:
         if not batch_jpegs:
@@ -1504,7 +1509,7 @@ async def _scan_parts_gen4(
             category="nudity",
             severity=seg["severity"],
             source="scanner",
-            detector=gen4_detector.DETECTOR_ID,
+            detector=det_id,
             thumbnail_ms=seg["thumbnail_ms"],
             version_id=vid,
             label_timeline=seg["label_timeline"],
@@ -1531,14 +1536,19 @@ async def _rescan_legacy_mixed_segments(segments: list[dict], overrides: dict[st
     if getattr(config, "scanner_engine", "legacy") != "gen4":
         return
     try:
-        await asyncio.to_thread(gen4_detector.get_engine, getattr(config, "gen4_model_path", ""))
+        model_path = getattr(config, "gen4_model_path", "")
+        await gen4_detector.ensure_models_async(
+            model_path,
+            auto_download=bool(getattr(config, "gen4_auto_download", True)),
+        )
+        eng = await asyncio.to_thread(gen4_detector.get_engine, model_path)
+        det_id = getattr(eng, "detector_id", gen4_detector.DETECTOR_ID)
     except Exception as exc:
         logger.warning("Cannot section-rescan legacy mixed-tier segments (Gen 4 unavailable): %s", exc)
         return
 
     THUMBNAILS_DIR.mkdir(parents=True, exist_ok=True)
     hardware = bool(getattr(config, "hw_decode", True))
-    model_path = getattr(config, "gen4_model_path", "")
     replaced_total = 0
 
     for seg in segments:
@@ -1586,7 +1596,7 @@ async def _rescan_legacy_mixed_segments(segments: list[dict], overrides: dict[st
             thumb_full = THUMBNAILS_DIR / thumb_name
             await asyncio.to_thread(thumb_full.write_bytes, jp_l[ch["peak_idx"]])
             ch["thumbnail_path"] = str(thumb_full)
-            ch["detector"] = gen4_detector.DETECTOR_ID
+            ch["detector"] = det_id
         await db.apply_rebucket_changes([], [(int(seg["id"]), children)])
         replaced_total += 1
         events.publish("segments_changed", guid=seg["plex_guid"])

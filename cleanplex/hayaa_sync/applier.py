@@ -6,6 +6,7 @@ from typing import Any
 
 from .. import database as db
 from .. import events, segment_files
+from ..importers._common import label_granularity
 from ..logger import get_logger
 from .models import (
     DISAGREE_MIN_SAMPLES,
@@ -41,6 +42,10 @@ class ClaimApplier:
         labels = [lbl for lbl in _claim_labels(claim).split(",") if lbl]
         for fam, conf in claim.machine.items():
             if fam == "subtitles":
+                return True
+            if fam in ("gen4_fine", "gen4_public") and any(
+                conf >= config.gen4_threshold_for(lbl) for lbl in labels or [""]
+            ):
                 return True
             if fam == "nudenet" and any(conf >= config.threshold_for(lbl) for lbl in labels or [""]):
                 return True
@@ -93,6 +98,7 @@ class ClaimApplier:
 
         config = config or await Config.load()
         preset = await self.get_preset()
+        conflict_bypass = (await db.get_setting("hayaa_conflict_bypass", "0") or "0") == "1"
         claims_all = [HayaaClaim.from_row(r) for r in await db.get_hayaa_claims(plex_guids)]
         segs_all = await db.get_segments_for_hayaa(plex_guids)
         versions_by_guid = await db.get_title_versions_for_guids(plex_guids)
@@ -144,8 +150,11 @@ class ClaimApplier:
                         await segment_files.delete_segment(pulled[cid]["id"])
                         counts.removed += 1
                         changed.add(guid)
+                    # Owner conflict bypass: never let community reject votes hide local detections,
+                    # and never let coarser community labels override/hide local fine-grained Gen 4 segments.
                     hide = (
-                        c.status == "rejected"
+                        not conflict_bypass
+                        and c.status == "rejected"
                         and preset != "cautious"
                         and ov != "restore"
                         and (c.severity in ("minimal", "low", "medium") or bool(c.verify_fp_drop))
@@ -153,7 +162,9 @@ class ClaimApplier:
                     ids_on = [
                         s["id"]
                         for s in local
-                        if (s.get("false_positive") or 0) == 0 and s.get("source") in FAMILY_OF_SOURCE
+                        if (s.get("false_positive") or 0) == 0
+                        and s.get("source") in FAMILY_OF_SOURCE
+                        and label_granularity(s.get("labels") or "") < 3
                     ]
                     ids_hidden = [s["id"] for s in local if s.get("false_positive") == db.FP_COMMUNITY]
                     if hide and ids_on:
@@ -173,6 +184,7 @@ class ClaimApplier:
                         decision == "apply"
                         and existing is not None
                         and _claim_labels(c)
+                        and label_granularity(existing.get("labels") or "") < label_granularity(_claim_labels(c))
                         and await db.fill_hayaa_segment_labels(existing["id"], _claim_labels(c))
                     ):
                         changed.add(guid)

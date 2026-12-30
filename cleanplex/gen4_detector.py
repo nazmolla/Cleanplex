@@ -12,6 +12,8 @@ Owns:
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import io
 import json
 import os
@@ -25,6 +27,7 @@ from PIL import Image
 from . import database as db
 from .importers._common import (
     GEN4_CODE_TO_LABEL,
+    MODESTY_LABELS,
     TIER_RANK_WITH_NONE,
     effective_label_severities,
 )
@@ -33,7 +36,58 @@ from .logger import get_logger
 logger = get_logger(__name__)
 
 DETECTOR_ID = "gen4"
+PUBLIC_MODESTY_DETECTOR_ID = "gen4-modesty-v1"
+FINE_DETECTOR_ID = "gen4-fine-v11"
 SIGLIP2_MODEL_ID = os.environ.get("CLEANPLEX_SIGLIP2_MODEL", "google/siglip2-base-patch16-naflex")
+
+# Public Gen 4 Modesty release assets (14 clean family-filtering buckets + JoyTag backbone).
+# Override via env vars for mirrors or local testing.
+PUBLIC_GEN4_RELEASE_TAG = "gen4-modesty-v1"
+GEN4_MODESTY_FILENAME = "gen4-modesty-v1.pt"
+JOYTAG_FILENAME = "joytag.pt"
+GEN4_MODESTY_URLS = [
+    os.environ.get(
+        "CLEANPLEX_GEN4_MODEL_URL",
+        f"https://github.com/nazmolla/Cleanplex/releases/download/{PUBLIC_GEN4_RELEASE_TAG}/{GEN4_MODESTY_FILENAME}",
+    ),
+]
+JOYTAG_URLS = [
+    os.environ.get(
+        "CLEANPLEX_JOYTAG_URL",
+        f"https://github.com/nazmolla/Cleanplex/releases/download/{PUBLIC_GEN4_RELEASE_TAG}/{JOYTAG_FILENAME}",
+    ),
+]
+# Verified SHA-256 checksums for the gen4-modesty-v1 release artifacts (env overrides supported).
+GEN4_MODESTY_SHA256 = os.environ.get(
+    "CLEANPLEX_GEN4_MODEL_SHA256",
+    "ce6fe014385fd7de2b5b995f3a2c341092d31b911a992a3dbd22efc0354f9a18",
+)
+JOYTAG_SHA256 = os.environ.get(
+    "CLEANPLEX_JOYTAG_SHA256",
+    "33ffedfccc4b46dd9ee12bc855b7d4161ad404e0faf1a32524820429c8ad83b7",
+)
+_MIN_MODEL_BYTES = 10 * 1024 * 1024  # 10 MB sanity floor against HTML error pages
+_download_lock = asyncio.Lock()
+_flavor_cache: dict[tuple[str, float], str] = {}
+
+_STATIC_MODESTY = frozenset({
+    "EXPOSED_GENITALIA",
+    "EXPOSED_FEMALE_BREASTS",
+    "BARE_BUTTOCKS",
+    "LINGERIE_OR_UNDERWEAR",
+    "SWIMWEAR",
+    "REVEALING_CLEAVAGE",
+    "BARE_MALE_CHEST",
+    "MENS_UNDERWEAR",
+    "BARE_LEGS_OR_FEET",
+})
+_NUDE_CONSISTENCY_MODESTY = frozenset({
+    "EXPLICIT_SEXUAL_CONTENT",
+    "EXPOSED_GENITALIA",
+    "EXPOSED_FEMALE_BREASTS",
+    "IMPLIED_SEXUAL_ACTIVITY",
+    "HIDDEN_NUDITY_OR_UNDRESSING",
+})
 
 RANK_TO_TIER = {0: "none", 1: "minimal", 2: "low", 3: "medium", 4: "high"}
 
@@ -149,21 +203,140 @@ CODE_PROMPTS: dict[str, tuple[str, str]] = {
 
 
 def models_dir() -> Path:
-    """Default directory storing Gen 4 weights (gen4-model.pt and joytag.pt)."""
+    """Default directory storing Gen 4 weights (gen4-model.pt / gen4-modesty-v1.pt and joytag.pt)."""
     return db.get_db_path().parent / "models" / "gen4"
 
 
 def resolve_checkpoint_path(configured: str = "") -> Path | None:
-    """Locate the Gen 4 checkpoint file; None if not installed yet."""
+    """Locate the Gen 4 checkpoint file; fine-tuned local checkpoints always take precedence."""
     if configured:
         p = Path(configured)
         return p if p.is_file() else None
     d = models_dir()
-    for name in ("gen4-model.pt", "gen4-v11-ens5.pt", "gen4-v10-ens5.pt"):
+    for name in ("gen4-model.pt", "gen4-v11-ens5.pt", "gen4-v10-ens5.pt", GEN4_MODESTY_FILENAME):
         cand = d / name
         if cand.is_file():
             return cand
     return None
+
+
+def _valid_torch_file(path: Path, expected_sha256: str = "") -> bool:
+    """True when *path* is a plausible PyTorch checkpoint (not an HTML error page or stub)."""
+    try:
+        if path.stat().st_size < _MIN_MODEL_BYTES:
+            return False
+        with open(path, "rb") as f:
+            head = f.read(64).lstrip()
+        if head.startswith(b"<"):
+            return False
+        if expected_sha256:
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            if h.hexdigest().lower() != expected_sha256.strip().lower():
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def inspect_checkpoint_flavor(configured: str = "") -> str:
+    """Return active checkpoint flavor: 'fine' (55-label teacher), 'modesty' (14-bucket public), or 'none'."""
+    ckpt = resolve_checkpoint_path(configured)
+    if ckpt is None:
+        return "none"
+    try:
+        key = (str(ckpt), ckpt.stat().st_mtime)
+    except OSError:
+        return "none"
+    cached = _flavor_cache.get(key)
+    if cached is not None:
+        return cached
+    if ckpt.name == GEN4_MODESTY_FILENAME:
+        flavor = "modesty"
+    else:
+        try:
+            import torch
+            meta = torch.load(str(ckpt), map_location="cpu", weights_only=False)
+            flavor = "modesty" if isinstance(meta, dict) and meta.get("arch") == "gen4_modesty_v1" else "fine"
+        except Exception:
+            flavor = "fine"
+    _flavor_cache[key] = flavor
+    return flavor
+
+
+def _download_file(urls: list[str], target: Path, expected_sha256: str = "") -> bool:
+    """Blocking atomic download of a model artifact; call via asyncio.to_thread."""
+    import httpx
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    for url in urls:
+        if not url:
+            continue
+        tmp = target.with_suffix(target.suffix + ".part")
+        try:
+            logger.info("Downloading Gen 4 asset %s from %s", target.name, url)
+            with httpx.stream("GET", url, follow_redirects=True, timeout=120) as resp:
+                resp.raise_for_status()
+                with open(tmp, "wb") as fh:
+                    for chunk in resp.iter_bytes(1 << 20):
+                        fh.write(chunk)
+            if not _valid_torch_file(tmp, expected_sha256):
+                tmp.unlink(missing_ok=True)
+                logger.warning("Downloaded %s failed integrity check; discarded", target.name)
+                continue
+            tmp.replace(target)
+            logger.info("Downloaded Gen 4 asset %s (%.1f MB)", target.name, target.stat().st_size / 1e6)
+            return True
+        except Exception as exc:
+            tmp.unlink(missing_ok=True)
+            logger.warning("Download of %s failed: %s", target.name, exc)
+    return False
+
+
+async def ensure_models_async(configured: str = "", *, auto_download: bool = True) -> Path | None:
+    """Ensure Gen 4 checkpoint and JoyTag backbone are present on disk.
+
+    Owner / local-file bypass:
+      - If *configured* is set, NEVER download or replace it.
+      - If any local checkpoint (e.g. gen4-model.pt fine-tuned teacher) already exists on disk,
+        NEVER download or overwrite it.
+      - If *auto_download* is False or CLEANPLEX_GEN4_AUTO_DOWNLOAD=0, never hit the network.
+    """
+    env_allow = os.environ.get("CLEANPLEX_GEN4_AUTO_DOWNLOAD", "1").strip() != "0"
+    allow = bool(auto_download and env_allow)
+
+    existing = resolve_checkpoint_path(configured)
+    if existing is not None:
+        # Local model already exists (e.g. fine-tuned teacher) -> bypass checkpoint download completely.
+        jt_path = existing.parent / JOYTAG_FILENAME
+        if jt_path.is_file() or not allow:
+            return existing
+        async with _download_lock:
+            if not jt_path.is_file():
+                await asyncio.to_thread(_download_file, JOYTAG_URLS, jt_path, JOYTAG_SHA256)
+        return existing
+
+    if configured or not allow:
+        return None
+
+    async with _download_lock:
+        existing = resolve_checkpoint_path("")
+        if existing is not None:
+            return existing
+        d = models_dir()
+        ckpt_target = d / GEN4_MODESTY_FILENAME
+        jt_target = d / JOYTAG_FILENAME
+        if not ckpt_target.is_file():
+            ok = await asyncio.to_thread(_download_file, GEN4_MODESTY_URLS, ckpt_target, GEN4_MODESTY_SHA256)
+            if not ok:
+                return None
+        if not jt_target.is_file():
+            ok = await asyncio.to_thread(_download_file, JOYTAG_URLS, jt_target, JOYTAG_SHA256)
+            if not ok:
+                return None
+        return ckpt_target
 
 
 # ── Pure-numpy Tier-Aware Segment Splitting & Instant Re-Bucketing ────────────
@@ -547,7 +720,71 @@ def _build_joytag_and_head_classes():
             code_logits = self.static_mask * raw_static + (1.0 - self.static_mask) * (raw_temp + prior)
             return scale_logits, parent_logits, code_logits
 
-    return _JoyTagNet, _Gen4TemporalNet
+    class _Gen4ModestyNet(nn.Module):
+        """Public 14-bucket distilled Modesty architecture (no text prompts required)."""
+
+        def __init__(
+            self,
+            labels: list[str] | None = None,
+            jt_l_dim: int = 5813,
+            jt_e_dim: int = 768,
+            s2_e_dim: int = 768,
+            d_model: int = 512,
+        ):
+            super().__init__()
+            self.labels = list(labels or MODESTY_LABELS)
+            self.n_labels = len(self.labels)
+            self.jt_l_proj = nn.Sequential(nn.LayerNorm(jt_l_dim), nn.Dropout(0.30), nn.Linear(jt_l_dim, 256), nn.GELU())
+            self.jt_e_proj = nn.Sequential(nn.LayerNorm(jt_e_dim), nn.Dropout(0.20), nn.Linear(jt_e_dim, 256), nn.GELU())
+            self.s2_e_proj = nn.Sequential(nn.LayerNorm(s2_e_dim), nn.Dropout(0.20), nn.Linear(s2_e_dim, 512), nn.GELU())
+            self.fuse = nn.Sequential(
+                nn.Linear(256 + 256 + 512, d_model),
+                nn.LayerNorm(d_model),
+                nn.GELU(),
+                nn.Dropout(0.20),
+                nn.Linear(d_model, d_model),
+                nn.LayerNorm(d_model),
+                nn.GELU(),
+            )
+            self.dt_emb = nn.Sequential(nn.Linear(3, d_model), nn.GELU(), nn.Linear(d_model, d_model))
+            enc_layer = nn.TransformerEncoderLayer(
+                d_model=d_model, nhead=8, dim_feedforward=d_model * 2, dropout=0.20,
+                activation="gelu", batch_first=True, norm_first=True,
+            )
+            self.temporal = nn.TransformerEncoder(enc_layer, num_layers=2)
+            self.ctx_gate = nn.Parameter(torch.tensor(0.3))
+            self.out_norm = nn.LayerNorm(d_model)
+            self.static_norm = nn.LayerNorm(d_model)
+            self.scale_head = nn.Linear(d_model, 5)
+            self.label_head_static = nn.Linear(d_model, self.n_labels)
+            self.label_head_temp = nn.Linear(d_model, self.n_labels)
+            static_mask = torch.tensor(
+                [1.0 if lbl in _STATIC_MODESTY else 0.0 for lbl in self.labels],
+                dtype=torch.float32,
+            )
+            self.register_buffer("static_mask", static_mask)
+
+        def encode_frames(self, jt_l, jt_e, s2_e, _s2_z=None):
+            h = torch.cat([self.jt_l_proj(jt_l), self.jt_e_proj(jt_e), self.s2_e_proj(s2_e)], dim=-1)
+            return self.fuse(h)
+
+        def forward_from_h(self, h_seq, dt_sec, pad_mask, center_idx):
+            dt_clamped = dt_sec.clamp(-15.0, 15.0) / 15.0
+            dt_feat = torch.stack([dt_clamped, dt_clamped.abs(), (dt_sec == 0).float()], dim=-1)
+            x = h_seq + self.dt_emb(dt_feat)
+            ctx = self.temporal(x, src_key_padding_mask=pad_mask)
+            b_idx = torch.arange(h_seq.size(0), device=h_seq.device)
+            h_c = h_seq[b_idx, center_idx]
+            ctx_c = ctx[b_idx, center_idx]
+            z_static = self.static_norm(h_c)
+            z_temp = self.out_norm(h_c + self.ctx_gate * (ctx_c - h_c))
+            scale_logits = self.scale_head(z_temp)
+            raw_static = self.label_head_static(z_static)
+            raw_temp = self.label_head_temp(z_temp)
+            label_logits = self.static_mask * raw_static + (1.0 - self.static_mask) * raw_temp
+            return scale_logits, None, label_logits
+
+    return _JoyTagNet, _Gen4TemporalNet, _Gen4ModestyNet
 
 
 _JOY_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
@@ -573,17 +810,28 @@ class Gen4Engine:
         self.ckpt_path = ckpt_path
         self.dev = "mps" if torch.backends.mps.is_available() else "cpu"
         self.use_fp16 = self.dev == "mps"
-        _JoyTagNet, _Gen4TemporalNet = _build_joytag_and_head_classes()
+        _JoyTagNet, _Gen4TemporalNet, _Gen4ModestyNet = _build_joytag_and_head_classes()
 
         ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
-        self.codes: list[str] = list(ckpt["codes"])
-        self.labels: list[str] = [GEN4_CODE_TO_LABEL.get(c, c.upper()) for c in self.codes]
-        self._nude_ix = [i for i, c in enumerate(self.codes) if c in _NUDE_CONSISTENCY_CODES]
-        self._genital_gate_ix = [i for i, c in enumerate(self.codes) if c in {"pu", "pe", "anf", "pv", "pa2"}]
-        self._sex_gate_ix = [i for i, c in enumerate(self.codes) if c in {"pv", "pa2", "bj", "hj", "lp", "fp", "faf", "laf", "mf", "mm", "ty", "sn"}]
+        self.is_modesty: bool = ckpt.get("arch") == "gen4_modesty_v1"
+        self.flavor: str = "modesty" if self.is_modesty else "fine"
+        self.detector_id: str = PUBLIC_MODESTY_DETECTOR_ID if self.is_modesty else FINE_DETECTOR_ID
+
+        if self.is_modesty:
+            self.labels: list[str] = list(ckpt.get("labels") or MODESTY_LABELS)
+            self.codes: list[str] = list(self.labels)
+            self._nude_ix = [i for i, l in enumerate(self.labels) if l in _NUDE_CONSISTENCY_MODESTY]
+            self._genital_gate_ix = [i for i, l in enumerate(self.labels) if l == "EXPOSED_GENITALIA"]
+            self._sex_gate_ix = [i for i, l in enumerate(self.labels) if l == "EXPLICIT_SEXUAL_CONTENT"]
+        else:
+            self.codes = list(ckpt["codes"])
+            self.labels = [GEN4_CODE_TO_LABEL.get(c, c.upper()) for c in self.codes]
+            self._nude_ix = [i for i, c in enumerate(self.codes) if c in _NUDE_CONSISTENCY_CODES]
+            self._genital_gate_ix = [i for i, c in enumerate(self.codes) if c in {"pu", "pe", "anf", "pv", "pa2"}]
+            self._sex_gate_ix = [i for i, c in enumerate(self.codes) if c in {"pv", "pa2", "bj", "hj", "lp", "fp", "faf", "laf", "mf", "mm", "ty", "sn"}]
 
         # 1. Load pure-PyTorch JoyTag weights from sibling joytag.pt
-        jt_path = ckpt_path.parent / "joytag.pt"
+        jt_path = ckpt_path.parent / JOYTAG_FILENAME
         if not jt_path.is_file():
             raise FileNotFoundError(f"JoyTag weights missing at {jt_path}")
         jt = _JoyTagNet()
@@ -591,7 +839,7 @@ class Gen4Engine:
         jt = jt.eval()
         self.jt = (jt.half() if self.use_fp16 else jt).to(self.dev)
 
-        # 2. Load SigLIP2-NaFlex vision encoder + precompute text prompt matrix once
+        # 2. Load SigLIP2-NaFlex vision encoder (and text prompt matrix ONLY for private fine teacher)
         local_s2 = ckpt_path.parent / "siglip2"
         s2_src = str(local_s2) if local_s2.is_dir() else SIGLIP2_MODEL_ID
         self.s2_proc = AutoProcessor.from_pretrained(s2_src)
@@ -599,27 +847,33 @@ class Gen4Engine:
             s2_src, dtype=torch.float16 if self.use_fp16 else torch.float32
         ).to(self.dev).eval()
         self.s2_vision = s2_full.vision_model
-        with torch.no_grad():
-            def _enc_txt(texts: list[str]) -> np.ndarray:
-                inp = self.s2_proc(text=texts, padding="max_length", max_length=64, truncation=True, return_tensors="pt").to(self.dev)
-                feat = s2_full.get_text_features(**inp)
-                if not isinstance(feat, torch.Tensor):
-                    feat = feat.pooler_output
-                return Fn.normalize(feat.float(), dim=-1).cpu().numpy()
+        self.t_pos: np.ndarray | None = None
+        self.t_neg: np.ndarray | None = None
+        if not self.is_modesty:
+            with torch.no_grad():
+                def _enc_txt(texts: list[str]) -> np.ndarray:
+                    inp = self.s2_proc(text=texts, padding="max_length", max_length=64, truncation=True, return_tensors="pt").to(self.dev)
+                    feat = s2_full.get_text_features(**inp)
+                    if not isinstance(feat, torch.Tensor):
+                        feat = feat.pooler_output
+                    return Fn.normalize(feat.float(), dim=-1).cpu().numpy()
 
-            self.t_pos = _enc_txt([CODE_PROMPTS[c][0] for c in self.codes])
-            self.t_neg = _enc_txt([CODE_PROMPTS[c][1] for c in self.codes])
+                self.t_pos = _enc_txt([CODE_PROMPTS[c][0] for c in self.codes])
+                self.t_neg = _enc_txt([CODE_PROMPTS[c][1] for c in self.codes])
         del s2_full
 
         # 3. Load 5-fold temporal Transformer heads (or single head)
         states = ckpt["nets"] if "nets" in ckpt else [ckpt["net"]]
         self.heads = []
         for st in states:
-            h_mod = _Gen4TemporalNet(self.codes).to(self.dev)
+            h_mod = _Gen4ModestyNet(self.labels).to(self.dev) if self.is_modesty else _Gen4TemporalNet(self.codes).to(self.dev)
             h_mod.load_state_dict(st)
             h_mod.eval()
             self.heads.append(h_mod)
-        logger.info("Gen 4 engine loaded (%s, %d head(s), %d labels, device=%s)", ckpt_path.name, len(self.heads), len(self.codes), self.dev)
+        logger.info(
+            "Gen 4 engine loaded (%s, flavor=%s, %d head(s), %d labels, device=%s)",
+            ckpt_path.name, self.flavor, len(self.heads), len(self.labels), self.dev,
+        )
 
     def encode_jpeg_batch(self, jpegs: list[bytes]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Encode one batch of JPEG bytes into (jt_l, jt_e, s2_e, s2_z) float16 numpy arrays."""
@@ -638,7 +892,10 @@ class Gen4Engine:
             }
             e_s2 = Fn.normalize(self.s2_vision(**s2_in).pooler_output.float(), dim=-1)
             e_s2_np = e_s2.cpu().numpy()
-            z_s2_np = ((e_s2_np @ self.t_pos.T) - (e_s2_np @ self.t_neg.T)).astype(np.float16)
+            if self.t_pos is not None and self.t_neg is not None:
+                z_s2_np = ((e_s2_np @ self.t_pos.T) - (e_s2_np @ self.t_neg.T)).astype(np.float16)
+            else:
+                z_s2_np = np.zeros((len(imgs), 0), dtype=np.float16)
             return (
                 l_jt.half().cpu().numpy(),
                 e_jt.half().cpu().numpy(),
@@ -661,18 +918,19 @@ class Gen4Engine:
         n = len(ts_ms)
         ts_sec = np.round(ts_ms / 1000.0).astype(np.int32)
         sc_sum = np.zeros((n, 5), dtype=np.float32)
-        cd_sum = np.zeros((n, len(self.codes)), dtype=np.float32)
+        cd_sum = np.zeros((n, len(self.labels)), dtype=np.float32)
         win = 2 * window_half + 1
         with torch.no_grad():
             for head in self.heads:
                 h_chunks = []
                 for a in range(0, n, 256):
                     b = min(n, a + 256)
+                    sz_arg = None if self.is_modesty else torch.from_numpy(s2_z[a:b].astype(np.float32)).to(self.dev)
                     h_chunks.append(head.encode_frames(
                         torch.from_numpy(jt_l[a:b].astype(np.float32)).to(self.dev),
                         torch.from_numpy(jt_e[a:b].astype(np.float32)).to(self.dev),
                         torch.from_numpy(s2_e[a:b].astype(np.float32)).to(self.dev),
-                        torch.from_numpy(s2_z[a:b].astype(np.float32)).to(self.dev),
+                        sz_arg,
                     ))
                 H = torch.cat(h_chunks, dim=0)
                 for a in range(0, n, 256):

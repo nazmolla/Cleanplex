@@ -173,3 +173,158 @@ async def test_legacy_feedback_does_not_suppress_or_overwrite_gen4(tmp_path):
         labels="MALE_CHEST_BARE", severity="minimal", source="scanner", detector="gen4",
     )
     assert (await db.get_segment_by_id(g4_a2))["false_positive"] == 1
+
+
+def test_modesty_labels_disjoint_and_projected():
+    from cleanplex.importers._common import (
+        BODY_LABELS,
+        ACTION_LABELS,
+        GEN4_TO_MODESTY,
+        MODESTY_LABELS,
+        label_granularity,
+        project_labels_to_modesty,
+    )
+
+    assert len(MODESTY_LABELS) == 14
+    assert set(MODESTY_LABELS).isdisjoint(BODY_LABELS)
+    assert set(MODESTY_LABELS).isdisjoint(ACTION_LABELS)
+    assert set(MODESTY_LABELS).isdisjoint(GEN4_LABELS)
+    assert set(MODESTY_LABELS) <= set(DETECTOR_LABELS)
+    assert set(GEN4_TO_MODESTY.values()) == set(MODESTY_LABELS)
+    assert project_labels_to_modesty("FEMALE_BREASTS_BARE,BLOWJOB,MAN_AND_WOMAN") == [
+        "EXPOSED_FEMALE_BREASTS",
+        "EXPLICIT_SEXUAL_CONTENT",
+    ]
+    assert label_granularity("FEMALE_BREASTS_BARE") == 3
+    assert label_granularity("EXPOSED_FEMALE_BREASTS") == 2
+    assert label_granularity("FEMALE_BREAST_EXPOSED") == 1
+
+
+@pytest.mark.asyncio
+async def test_gen4_auto_download_bypasses_existing_local_model(tmp_path, monkeypatch):
+    """Owner bypass: never downloads or overwrites when a local gen4-model.pt or custom path exists."""
+    db.set_db_path(tmp_path / "test.db")
+    await db.init_db()
+
+    d = gen4_detector.models_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    local_fine = d / "gen4-model.pt"
+    local_fine.write_bytes(b"fine-teacher-sentinel")
+    (d / "joytag.pt").write_bytes(b"joytag-sentinel")
+
+    download_calls = []
+
+    def _boom(*args, **kwargs):
+        download_calls.append((args, kwargs))
+        return False
+
+    monkeypatch.setattr(gen4_detector, "_download_file", _boom)
+
+    # 1. Existing gen4-model.pt -> bypassed completely (zero download calls, file untouched)
+    resolved = await gen4_detector.ensure_models_async("", auto_download=True)
+    assert resolved == local_fine
+    assert local_fine.read_bytes() == b"fine-teacher-sentinel"
+    assert download_calls == []
+
+    # 2. Explicit custom path -> never auto-downloads even if file missing
+    assert await gen4_detector.ensure_models_async(str(tmp_path / "missing.pt"), auto_download=True) is None
+    assert download_calls == []
+
+    # 3. auto_download=False -> never downloads even when directory is empty
+    local_fine.unlink()
+    assert await gen4_detector.ensure_models_async("", auto_download=False) is None
+    assert download_calls == []
+
+    # 4. CLEANPLEX_GEN4_AUTO_DOWNLOAD=0 -> never downloads
+    monkeypatch.setenv("CLEANPLEX_GEN4_AUTO_DOWNLOAD", "0")
+    assert await gen4_detector.ensure_models_async("", auto_download=True) is None
+    assert download_calls == []
+
+
+@pytest.mark.asyncio
+async def test_hayaa_sync_gen4_planning_and_owner_conflict_bypass(tmp_path):
+    """Planner maps gen4 fine/public properly; applier never hides local fine or conflict-bypassed segments."""
+    from cleanplex.hayaa_sync.applier import ClaimApplier
+    from cleanplex.hayaa_sync.models import SyncTitle, parse_view
+    from cleanplex.hayaa_sync.planner import PushPlanner
+
+    db.set_db_path(tmp_path / "test.db")
+    await db.init_db()
+
+    # 1. PushPlanner maps fine and public Gen 4 segments to distinct families
+    planner = PushPlanner()
+    t = SyncTitle(plex_guid="imdb://tt7777", title="Test", duration_ms=600_000, status="done", scan_version=5)
+    segs = [
+        {
+            "id": 1, "start_ms": 10_000, "end_ms": 20_000, "source": "scanner",
+            "detector": "gen4-fine-v11", "labels": "FEMALE_BREASTS_BARE", "confidence": 0.88,
+            "severity": "high", "false_positive": 0,
+        },
+        {
+            "id": 2, "start_ms": 30_000, "end_ms": 40_000, "source": "scanner",
+            "detector": "gen4-modesty-v1", "labels": "SWIMWEAR", "confidence": 0.77,
+            "severity": "low", "false_positive": 0,
+        },
+    ]
+    desired = planner.desired_observations("a" * 64, t, segs, [], {}, "nudenet-320n")
+    by_det = {obs.body["detector"]: obs.body for obs in desired.values()}
+    assert set(by_det) == {"gen4_fine", "gen4_public"}
+    assert by_det["gen4_fine"]["labels"] == ["FEMALE_BREASTS_BARE"]
+    assert by_det["gen4_public"]["labels"] == ["SWIMWEAR"]
+
+    # 2. parse_view accepts public pulls with modesty_labels AND admin pulls with fine labels
+    pub_claims = parse_view({
+        "claims": [{
+            "claim_id": "c1", "start": 10.0, "end": 20.0, "status": "accepted", "basis": "machine",
+            "modesty_labels": ["EXPOSED_FEMALE_BREASTS"], "category": "nudity", "severity": "high",
+            "machine": {"gen4_public": 0.85}, "supporters": 2, "rejecters": 0,
+        }],
+    }, runtime_ms=600_000)
+    assert pub_claims is not None and pub_claims[0].labels == "EXPOSED_FEMALE_BREASTS"
+
+    adm_claims = parse_view({
+        "claims": [{
+            "claim_id": "c2", "start": 10.0, "end": 20.0, "status": "accepted", "basis": "machine",
+            "labels": ["FEMALE_BREASTS_BARE"], "modesty_labels": ["EXPOSED_FEMALE_BREASTS"],
+            "category": "nudity", "severity": "high",
+            "machine": {"gen4_fine": 0.88}, "supporters": 1, "rejecters": 0,
+        }],
+    }, runtime_ms=600_000)
+    assert adm_claims is not None and adm_claims[0].labels == "FEMALE_BREASTS_BARE"
+
+    # 3. Local fine-grained Gen 4 segment is NEVER downgraded or hidden by community reject
+    seg_id = await db.insert_segment(
+        "imdb://tt7777", "Test", 10_000, 20_000,
+        labels="BRA", severity="low", source="scanner", detector="gen4-fine-v11",
+    )
+    await db.replace_hayaa_claims(
+        "a" * 64, "imdb://tt7777",
+        [{
+            "claim_id": "c3", "start_ms": 10_000, "end_ms": 20_000,
+            "status": "rejected", "basis": "machine", "labels": "LINGERIE_OR_UNDERWEAR",
+            "category": "nudity", "severity": "low", "machine": json.dumps({"nudenet": 0.7}),
+            "supporters": 1, "rejecters": 3,
+        }],
+    )
+    await ClaimApplier().apply_titles(["imdb://tt7777"])
+    seg_after = await db.get_segment_by_id(seg_id)
+    assert seg_after["false_positive"] == 0
+    assert seg_after["labels"] == "BRA"
+
+    # 4. hayaa_conflict_bypass="1" also protects legacy local segments from community hiding
+    await db.set_setting("hayaa_conflict_bypass", "1")
+    leg_id = await db.insert_segment(
+        "imdb://tt8888", "Test 2", 50_000, 60_000,
+        labels="FEMALE_BREAST_COVERED", severity="low", source="scanner", detector="nudenet-320n",
+    )
+    await db.replace_hayaa_claims(
+        "b" * 64, "imdb://tt8888",
+        [{
+            "claim_id": "c4", "start_ms": 50_000, "end_ms": 60_000,
+            "status": "rejected", "basis": "machine", "labels": "LINGERIE_OR_UNDERWEAR",
+            "category": "nudity", "severity": "low", "machine": json.dumps({"nudenet": 0.7}),
+            "supporters": 1, "rejecters": 3,
+        }],
+    )
+    await ClaimApplier().apply_titles(["imdb://tt8888"])
+    assert (await db.get_segment_by_id(leg_id))["false_positive"] == 0

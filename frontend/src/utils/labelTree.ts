@@ -156,12 +156,32 @@ export interface ResolvedTreeNode {
   children: ResolvedTreeNode[]
 }
 
-const KNOWN_GEN4_SET: ReadonlySet<string> = new Set(
-  GEN4_LABEL_TREE.flatMap(n => [
+const MODESTY_LABEL_LIST: readonly string[] = [
+  'EXPLICIT_SEXUAL_CONTENT',
+  'EXPOSED_GENITALIA',
+  'EXPOSED_FEMALE_BREASTS',
+  'IMPLIED_SEXUAL_ACTIVITY',
+  'HIDDEN_NUDITY_OR_UNDRESSING',
+  'BARE_BUTTOCKS',
+  'LINGERIE_OR_UNDERWEAR',
+  'SWIMWEAR',
+  'REVEALING_CLEAVAGE',
+  'ROMANTIC_KISSING',
+  'SUGGESTIVE_TOUCHING',
+  'BARE_MALE_CHEST',
+  'MENS_UNDERWEAR',
+  'BARE_LEGS_OR_FEET',
+] as const
+
+const MODESTY_LABEL_SET: ReadonlySet<string> = new Set(MODESTY_LABEL_LIST)
+
+const KNOWN_GEN4_SET: ReadonlySet<string> = new Set([
+  ...GEN4_LABEL_TREE.flatMap(n => [
     ...(n.labels ?? []),
     ...(n.children ?? []).flatMap(c => c.labels ?? []),
   ]),
-)
+  ...MODESTY_LABEL_LIST,
+])
 
 function resolveNode(
   node: LabelTreeNode,
@@ -201,6 +221,20 @@ export function buildLabelTree(
   const roots = GEN4_LABEL_TREE
     .map(n => resolveNode(n, availSet, severities))
     .filter((n): n is ResolvedTreeNode => n !== null)
+
+  const modesty = sortLabelsByTier(
+    availableLabels.filter(l => MODESTY_LABEL_SET.has(l)),
+    severities,
+  )
+  if (modesty.length > 0) {
+    roots.push({
+      id: 'modesty',
+      nameKey: 'tree_modesty',
+      allLabels: modesty,
+      directLabels: modesty,
+      children: [],
+    })
+  }
 
   const legacy = sortLabelsByTier(
     availableLabels.filter(l => !KNOWN_GEN4_SET.has(l)),
