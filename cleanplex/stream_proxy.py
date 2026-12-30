@@ -34,6 +34,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 from .logger import get_logger
+from .mkv_segments import first_cluster_time, last_cluster_end_time, shift_clusters, trim_and_shift_clusters
 
 logger = get_logger(__name__)
 
@@ -50,6 +51,19 @@ _START_PATHS = {
 _PART = re.compile(r"^/library/parts/(\d+)/(?!indexes/)")
 # Cached allow/deny of direct file requests per (token, rating key): players issue many range requests.
 _PART_DECISION_TTL_S = 60
+# A subtitle file the player loads by itself instead of through the transcode session (#266).
+_SUBTITLE_FILE = re.compile(r"^/library/streams/(\d+)(?:\.\w+)?$")
+# Plex's segmenter accepts a keyframe this much before a segment's nominal start (-segment_time_delta).
+SEGMENT_TIME_DELTA_MS = 62.5
+MIN_COPIED_SEGMENT_MS = 3000
+# Default safety buffer added before/after each flagged segment (Option 1: 0.5 s instead of 3 s,
+# since Gen 4 scans at 1 fps and snapping outward to GOP/segment boundaries adds extra margin).
+DEFAULT_CUT_BUFFER_MS = 500
+# Plex's MKV HLS muxer offsets all Cluster Timecodes by +10 s (-output_ts_offset 10).
+PLEX_MKV_TS_OFFSET_MS = 10_000
+# Minimum clean GOP duration (ms) guaranteed strictly inside a boundary segment before keeping it to trim.
+MIN_TRIM_CLEAN_GOP_MS = 1000
+_SEG_CACHE_LIMIT = 2
 _DECISION_PATH = "/video/:/transcode/universal/decision"
 # Soft subtitles for a transcoded session come as one file on the film's timeline (Plex Web's
 # resolveSubtitlesUrl); they must be shifted like the video or they run ahead after a cut.
@@ -76,13 +90,17 @@ class PlaylistEdit:
     """Result of editing a variant playlist."""
 
     text: str
-    removed: list[int] = field(default_factory=list)  # segment indexes dropped
-    spans: list[Range] = field(default_factory=list)  # removed time, original timeline, merged
+    removed: list[int] = field(default_factory=list)  # segment indexes dropped whole
+    spans: list[Range] = field(default_factory=list)  # whole-removed spans, original timeline, merged
     kept: int = 0
+    trimmed: list[int] = field(default_factory=list)  # boundary MKV segments kept and GOP-trimmed on serve
+    trimmed_est_ms: dict[int, int] = field(default_factory=dict)  # segment index -> estimated ms trimmed
+    trimmed_spans: list[Range] = field(default_factory=list)  # estimated GOP spans trimmed inside kept segments
+    seg_dur_ms: int = 10_000  # nominal HLS segment duration (ms) from #EXTINF
 
     @property
     def removed_ms(self) -> int:
-        return sum(end - start for start, end in self.spans)
+        return sum(end - start for start, end in self.spans) + sum(self.trimmed_est_ms.values())
 
 
 # In copy mode Plex may start a segment on a keyframe up to this long before the playlist's
@@ -95,30 +113,89 @@ def _first_at_or_after(keyframes: list[int], t_ms: float) -> float:
     return keyframes[i] if i < len(keyframes) else float("inf")
 
 
+def _merge_ranges(ranges: list[Range]) -> list[Range]:
+    """Sort and merge overlapping or touching (start_ms, end_ms) ranges."""
+    if not ranges:
+        return []
+    ordered = sorted(ranges)
+    out = [ordered[0]]
+    for s, e in ordered[1:]:
+        if s <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], e))
+        else:
+            out.append((s, e))
+    return out
+
+
+def _trim_plan_for_segment(
+    keyframes: list[int], start: float, end: float, lo: float, hi: float, ranges: list[Range],
+) -> tuple[int, list[Range]] | None:
+    """Return (estimated_trimmed_ms, flagged_gop_spans) if this MKV copy segment can be GOP-trimmed safely.
+
+    To guarantee the served segment never turns up empty despite +/-1.5 s keyframe-boundary drift,
+    a segment is only kept for trimming when at least one clean GOP (>= MIN_TRIM_CLEAN_GOP_MS)
+    lies strictly inside the guaranteed-present interior [lo_max, hi_min].
+    """
+    lo_max = _first_at_or_after(keyframes, start)
+    hi_min = _first_at_or_after(keyframes, end - COPY_BOUNDARY_TOLERANCE_MS)
+    if lo_max >= hi_min or hi_min == float("inf"):
+        return None
+
+    has_clean_interior = False
+    g_lo = bisect.bisect_left(keyframes, lo_max)
+    g_hi = bisect.bisect_right(keyframes, hi_min)
+    for g in range(g_lo, g_hi - 1):
+        gs, ge = keyframes[g], keyframes[g + 1]
+        if ge - gs < MIN_TRIM_CLEAN_GOP_MS:
+            continue
+        if not any(gs < r_end and ge > r_start for r_start, r_end in ranges):
+            has_clean_interior = True
+            break
+    if not has_clean_interior:
+        return None
+
+    # Estimate flagged GOP time inside this segment's nominal GOP span [seg_start_kf, seg_end_kf].
+    seg_lo = _first_at_or_after(keyframes, start)
+    seg_hi = hi if hi != float("inf") else keyframes[-1]
+    f_lo = bisect.bisect_left(keyframes, seg_lo)
+    f_hi = bisect.bisect_right(keyframes, seg_hi)
+    flagged_spans: list[Range] = []
+    est_ms = 0
+    for g in range(f_lo, min(f_hi, len(keyframes) - 1)):
+        gs, ge = keyframes[g], keyframes[g + 1]
+        if gs >= seg_hi:
+            break
+        if any(gs < r_end and ge > r_start for r_start, r_end in ranges):
+            flagged_spans.append((gs, ge))
+            est_ms += ge - gs
+    return est_ms, _merge_ranges(flagged_spans)
+
+
 def edit_playlist(
     text: str, ranges: list[Range], offset_ms: int = 0, keyframes: list[int] | None = None,
 ) -> PlaylistEdit:
     """Drop every segment that overlaps one of *ranges* from a Plex variant playlist.
 
     A segment's time is the running sum of EXTINF durations, starting at *offset_ms*
-    (the `offset` the stream was started at). Whole segments are removed, so the cut
-    always widens outward to segment boundaries and never leaves flagged frames in.
-    #EXT-X-DISCONTINUITY is inserted where a gap was cut, since the next segment's
-    timestamps jump.
-
-    With *keyframes* (ms, file time) the stream is a copy, whose segments start on a source
-    keyframe near the nominal time rather than exactly on it. A segment then counts as
-    overlapping when anything from its earliest possible start (first keyframe at or after
-    nominal start minus the tolerance) to its latest possible end (first keyframe at or
-    after the nominal end) touches a range. The returned spans stay nominal, because the
-    player's clock runs on the EXTINF durations it was given.
+    (the `offset` the stream was started at). Whole segments are removed unless the playlist
+    carries copy-mode Matroska segments (#EXT-X-MAP + keyframes) with a guaranteed clean
+    interior GOP, in which case the boundary segment is kept and trimmed at GOP/Cluster
+    boundaries on serve.
+    #EXT-X-DISCONTINUITY is inserted where a gap was cut for MPEG-TS streams; for Matroska
+    (#EXT-X-MAP) the proxy moves Cluster timestamps back itself, so the tag is omitted.
     """
     lines = text.splitlines()
+    matroska = "#EXT-X-MAP" in text
     out: list[str] = []
     removed: list[int] = []
     spans: list[Range] = []
+    trimmed: list[int] = []
+    trimmed_est_ms: dict[int, int] = {}
+    trimmed_spans: list[Range] = []
     kept = 0
     cursor_ms = float(offset_ms)
+    seg_dur_ms = 10_000
+    saw_extinf = False
     index = 0
     after_gap = False
     i = 0
@@ -129,6 +206,9 @@ def edit_playlist(
             i += 1
             continue
         duration_ms = float(match.group(1)) * 1000
+        if not saw_extinf and duration_ms > 0:
+            seg_dur_ms = round(duration_ms)
+            saw_extinf = True
         uri = lines[i + 1] if i + 1 < len(lines) else ""
         start, end = cursor_ms, cursor_ms + duration_ms
         lo, hi = start, end
@@ -136,22 +216,47 @@ def edit_playlist(
             lo = _first_at_or_after(keyframes, start - COPY_BOUNDARY_TOLERANCE_MS)
             hi = _first_at_or_after(keyframes, end)
         if any(lo < r_end and hi > r_start for r_start, r_end in ranges):
-            removed.append(index)
-            if spans and spans[-1][1] == round(start):
-                spans[-1] = (spans[-1][0], round(end))
+            trim_plan = (
+                _trim_plan_for_segment(keyframes, start, end, lo, hi, ranges)
+                if (matroska and keyframes and duration_ms >= MIN_COPIED_SEGMENT_MS)
+                else None
+            )
+            if trim_plan is not None:
+                est_ms, f_spans = trim_plan
+                trimmed.append(index)
+                trimmed_est_ms[index] = est_ms
+                trimmed_spans.extend(f_spans)
+                if after_gap:
+                    after_gap = False
+                out.extend((lines[i], uri))
+                kept += 1
             else:
-                spans.append((round(start), round(end)))
-            after_gap = kept > 0
+                removed.append(index)
+                if spans and spans[-1][1] == round(start):
+                    spans[-1] = (spans[-1][0], round(end))
+                else:
+                    spans.append((round(start), round(end)))
+                after_gap = kept > 0
         else:
             if after_gap:
-                out.append("#EXT-X-DISCONTINUITY")
+                if not matroska:
+                    out.append("#EXT-X-DISCONTINUITY")
                 after_gap = False
             out.extend((lines[i], uri))
             kept += 1
         cursor_ms = end
         index += 1
         i += 2
-    return PlaylistEdit("\n".join(out) + "\n", removed, spans, kept)
+    return PlaylistEdit(
+        "\n".join(out) + "\n",
+        removed,
+        spans,
+        kept,
+        trimmed=trimmed,
+        trimmed_est_ms=trimmed_est_ms,
+        trimmed_spans=_merge_ranges(trimmed_spans),
+        seg_dur_ms=seg_dur_ms,
+    )
 
 
 def original_to_edited(t_ms: int, spans: list[Range]) -> int:
@@ -166,6 +271,32 @@ def original_to_edited(t_ms: int, spans: list[Range]) -> int:
         elif t_ms > start:
             shift += t_ms - start
     return t_ms - shift
+
+
+WATCHED_SHARE = 0.9  # Plex marks a title watched, and forgets its resume point, from here on
+
+
+def _effective_spans(session: "_Session") -> list[Range]:
+    """All cut spans (whole-removed + GOP-trimmed), merged, in original film time."""
+    if not session.trimmed_spans:
+        return list(session.spans)
+    return _merge_ranges(list(session.spans) + list(session.trimmed_spans))
+
+
+def position_to_store(t_ms: int, duration_ms: int, session: "_Session") -> int:
+    """What Plex should keep for position *t_ms* of a cut stream.
+
+    Normally the film's own time. A player that seeks by itself reads the stored position back as a
+    place in the cut stream, so the film's time would skip ahead by every cut before it at each
+    resume; it gets its own time back (a device without cuts then resumes early, never late). Near
+    the end the film's time is stored again, so a film with long cuts still counts as watched.
+    """
+    spans = _effective_spans(session)
+    film = edited_to_original(t_ms, spans)
+    cut_length = duration_ms - sum(end - start for start, end in spans)
+    if session.seeks_itself and (duration_ms <= 0 or t_ms < WATCHED_SHARE * cut_length):
+        return t_ms
+    return film
 
 
 def edited_to_original(t_ms: int, spans: list[Range]) -> int:
@@ -347,6 +478,31 @@ class _Session:
     recorded: set[int] = field(default_factory=set)  # cut indexes already recorded
     keyframes: list[int] | None = None  # set when the stream is a copy (see edit_playlist)
     version_id: int = 0
+    # The player gets the whole playlist and finds the resume point in it itself (Matroska HLS, #266).
+    seeks_itself: bool = False
+    token: str = field(default="", repr=False)  # in memory only: finds the stream of a request with no client id
+    fetched: set[int] = field(default_factory=set)  # segment indexes this client asked for (since this process started)
+    # Cut index -> its real length (ms), read from Plex's own segments when the player crosses it (see measure_cut).
+    measured: dict[int, int] = field(default_factory=dict)
+    # Cut index -> raw first_cluster_time of segment (last+1) when measured, to detect transcoder restarts.
+    measured_end_tc: dict[int, int] = field(default_factory=dict)
+    # Boundary MKV segments kept in the playlist and GOP-trimmed on serve (Option 2).
+    trimmed: list[int] = field(default_factory=list)
+    trimmed_est_ms: dict[int, int] = field(default_factory=dict)
+    trimmed_ms: dict[int, int] = field(default_factory=dict)  # actual measured trimmed ms on serve
+    trimmed_spans: list[Range] = field(default_factory=list)
+    trimmed_recorded: set[int] = field(default_factory=set)
+    # Served segment index -> (rebased_first_tc, rebased_last_end_tc) for continuity / anti-overlap guard.
+    seg_bounds: dict[int, tuple[int, int]] = field(default_factory=dict)
+    # Detected MKV base timestamp offset (Plex uses +10,000 ms; synthetic tests use 0).
+    mkv_base_ms: int | None = None
+    seg_dur_ms: int = 10_000
+    # Cumulative drift correction (ms) applied after continuity clamps across transcoder restarts.
+    run_drift_ms: int = 0
+    # Tiny bounded cache of recently served transformed segments so Range: resumes return identical 206 bytes.
+    seg_cache: OrderedDict[int, tuple[bytes, dict[str, str], str | None]] = field(
+        default_factory=OrderedDict, repr=False
+    )
 
 
 RangesProvider = Callable[[str, str | None], Awaitable[list[Range]]]  # (rating_key, username) -> ranges
@@ -396,6 +552,309 @@ def cut_boundaries(removed: list[int]) -> dict[int, int]:
             out[index + 1] = run
             run += 1
     return out
+
+
+def _removed_runs(removed: list[int]) -> list[tuple[int, int]]:
+    """The first and last index of each run of consecutive removed segments."""
+    runs: list[tuple[int, int]] = []
+    for index in sorted(removed):
+        if runs and runs[-1][1] + 1 == index:
+            runs[-1] = (runs[-1][0], index)
+        else:
+            runs.append((index, index))
+    return runs
+
+
+def real_cuts(session: "_Session") -> list[Range]:
+    """Each cut's real start and end in the film (ms), one per run of removed segments.
+
+    Plex starts a copied segment on the first keyframe at or after its place in the playlist, so a
+    cut is seconds longer or shorter than the playlist says, and the difference adds up over a film
+    (8 s after seven cuts, #266). Video and subtitles both move by these lengths, so they agree. A
+    re-encoded stream (no keyframes, or segments of a second or two) keeps the playlist's times.
+    """
+    runs = _removed_runs(session.removed)
+    if not session.keyframes or len(runs) != len(session.spans) or not runs:
+        return list(session.spans)
+    length = (session.spans[0][1] - session.spans[0][0]) / (runs[0][1] - runs[0][0] + 1)
+    if length < MIN_COPIED_SEGMENT_MS:
+        return list(session.spans)
+    keyframes = session.keyframes
+    starts = [session.offset_ms]
+    at = bisect.bisect_right(keyframes, session.offset_ms)  # each segment takes a later keyframe than the last
+    for index in range(1, runs[-1][1] + 2):
+        at = max(at, bisect.bisect_left(keyframes, session.offset_ms + index * length - SEGMENT_TIME_DELTA_MS))
+        if at >= len(keyframes):
+            break
+        starts.append(keyframes[at])
+        at += 1
+    return [
+        (starts[first], starts[last + 1]) if last + 1 < len(starts) else span
+        for (first, last), span in zip(runs, session.spans)
+    ]
+
+
+def cut_lengths(session: "_Session") -> list[int]:
+    """Each whole-removed cut's length (ms): measured from Plex's segments when known, else the keyframe estimate."""
+    return [session.measured.get(k, end - start) for k, (start, end) in enumerate(real_cuts(session))]
+
+
+def _rebase_delta_ms(session: "_Session", index: int) -> int:
+    """How far back segment *index* moves: every cut and trimmed GOP before it plus drift correction."""
+    whole_before = sum(
+        length for (_, last), length in zip(_removed_runs(session.removed), cut_lengths(session)) if last < index
+    )
+    trimmed_before = sum(
+        session.trimmed_ms.get(ti, session.trimmed_est_ms.get(ti, 0))
+        for ti in session.trimmed
+        if ti < index
+    )
+    return max(0, whole_before + trimmed_before + session.run_drift_ms)
+
+
+def _detect_mkv_base_ms(session: "_Session", raw_first_tc: int, index: int) -> int:
+    """Detect whether this MKV stream carries Plex's +10 s Cluster Timecode offset (vs 0 in tests)."""
+    if session.mkv_base_ms is not None:
+        return session.mkv_base_ms
+    expected_film_ms = session.offset_ms + index * session.seg_dur_ms
+    diff = raw_first_tc - expected_film_ms
+    if 5_500 <= diff <= 15_000:
+        session.mkv_base_ms = PLEX_MKV_TS_OFFSET_MS
+        return PLEX_MKV_TS_OFFSET_MS
+    session.mkv_base_ms = 0
+    return 0
+
+
+async def _first_time_of(client: httpx.AsyncClient, path: str, params: dict, headers: dict) -> int | None:
+    """The first Cluster Timecode of the segment at *path*, reading only its first bytes."""
+    async with client.stream("GET", path, params=params, headers=headers) as upstream:
+        if upstream.status_code != 200:
+            return None
+        head = b""
+        async for chunk in upstream.aiter_bytes():
+            head += chunk
+            if len(head) >= 4096:
+                break
+    return first_cluster_time(head)
+
+
+async def measure_cut(
+    client: httpx.AsyncClient, session: "_Session", session_id: str, index: int, body: bytes, path: str,
+    params: dict, headers: dict,
+) -> None:
+    """Measure a cut's real length at the moment the player crosses it.
+
+    The keyframe estimate can be seconds off (Soulm8te 2026-12-22: 42.9 s estimated, 37.4 s real), and a
+    segment moved back too far overlaps the one before it: the Apple TV then fetches it again and again
+    and never plays on. Plex's own segments say exactly where the cut starts and ends: the first removed
+    segment starts where the last played one ends, and *body* (the first segment after the cut) starts
+    where play resumes. Only done when the player has just played the segment before the cut, so the
+    first removed segment is already made in this transcode and asking for it never makes Plex seek.
+
+    Also detects mid-session transcoder restarts: if *index* is served again with a different raw
+    first Cluster Timecode than before, stale measurements from the earlier transcoder run are cleared
+    and re-measured.
+    """
+    for k, (first, last) in enumerate(_removed_runs(session.removed)):
+        if last + 1 != index:
+            continue
+        end = first_cluster_time(body)
+        if end is None:
+            return
+        # Detect transcoder restart: same segment arrived with a shifted raw start timestamp.
+        prev_end_tc = session.measured_end_tc.get(k)
+        if prev_end_tc is not None and abs(end - prev_end_tc) > 100:
+            for stale_k in [mk for mk in list(session.measured) if mk >= k]:
+                session.measured.pop(stale_k, None)
+                session.measured_end_tc.pop(stale_k, None)
+            session.run_drift_ms = 0
+        if k in session.measured or first - 1 not in session.fetched:
+            continue
+        number = re.search(r"/(\d+)\.ts$", path)
+        if number is None:
+            return
+        sibling = path[:number.start(1)] + f"{first:0{len(number.group(1))}d}" + path[number.end(1):]
+        try:
+            start = await _first_time_of(client, sibling, params, headers)
+        except httpx.HTTPError as exc:
+            logger.warning("Cut %d of session %s: could not read segment %d (%s)", k + 1, session_id, first, exc)
+            return
+        if start is None or not 0 < end - start < 4 * (session.spans[k][1] - session.spans[k][0]) + 20_000:
+            return
+        estimate = cut_lengths(session)[k]
+        session.measured[k] = end - start
+        session.measured_end_tc[k] = end
+        logger.info("Cut %d of session %s: really %d ms (estimate was %d ms)", k + 1, session_id, end - start, estimate)
+
+
+def retime_subtitle_file(body: bytes, cuts: list[Range]) -> bytes:
+    """A whole subtitle file moved to the cut film's times; anything that is not timed text is returned as is."""
+    if b"-->" not in body and b"Dialogue:" not in body:
+        return body
+    try:
+        encoding = "utf-8"
+        text = body.decode(encoding)
+    except UnicodeDecodeError:
+        encoding = "latin-1"  # maps every byte to itself, and the times are ASCII
+        text = body.decode(encoding)
+    return shift_subtitles(text, cuts).encode(encoding)
+
+
+def segment_needs_rebase(session: "_Session", index: int) -> bool:
+    """A segment at/after the first trimmed or removed segment may need MKV timestamp rebasing (#266)."""
+    if index in session.trimmed:
+        return True
+    first_edit: int | None = None
+    if session.removed:
+        first_edit = min(session.removed)
+    if session.trimmed:
+        mt = min(session.trimmed)
+        first_edit = mt if first_edit is None else min(first_edit, mt)
+    return first_edit is not None and index > first_edit
+
+
+_BYTE_RANGE = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+
+def ranged_response(body: bytes, range_header: str, headers: dict, media_type: str | None) -> Response:
+    """*body*, or the one part of it that *range_header* asks for.
+
+    A player paused for over a minute loses its connection in the middle of a segment and asks for the
+    rest on resume. Sent the whole segment instead, the Apple TV rejects it and retries without end
+    (Soulm8te, 2026-12-22 and 12-23).
+    """
+    headers = {**headers, "accept-ranges": "bytes"}
+    match = _BYTE_RANGE.match(range_header.strip())
+    if not match or match.groups() == ("", ""):
+        return Response(body, 200, headers, media_type=media_type)
+    size = len(body)
+    if match[1]:
+        start, end = int(match[1]), min(int(match[2]) if match[2] else size - 1, size - 1)
+    else:
+        start, end = max(size - int(match[2]), 0), size - 1  # the last N bytes
+    if start >= size or start > end:
+        return Response(b"", 416, {**headers, "content-range": f"bytes */{size}"})
+    headers["content-range"] = f"bytes {start}-{end}/{size}"
+    return Response(body[start:end + 1], 206, headers, media_type=media_type)
+
+
+def _prev_kept_index(session: "_Session", index: int) -> int | None:
+    """The immediately preceding kept segment index before *index* (skipping removed runs)."""
+    removed_set = set(session.removed)
+    j = index - 1
+    while j >= 0 and j in removed_set:
+        j -= 1
+    return j if j >= 0 else None
+
+
+def _persist_delta_adjustment(session: "_Session", index: int, adj_ms: int) -> None:
+    """Fold a continuity clamp delta adjustment into the preceding cut or session drift so later segments align."""
+    if adj_ms == 0:
+        return
+    for k, (_, last) in enumerate(_removed_runs(session.removed)):
+        if last + 1 == index:
+            cur = session.measured.get(k, cut_lengths(session)[k])
+            session.measured[k] = max(0, cur + adj_ms)
+            return
+    session.run_drift_ms += adj_ms
+
+
+def _cache_segment(session: "_Session", index: int, body: bytes, headers: dict[str, str], media_type: str | None) -> None:
+    session.seg_cache.pop(index, None)
+    session.seg_cache[index] = (body, headers, media_type)
+    while len(session.seg_cache) > _SEG_CACHE_LIMIT:
+        session.seg_cache.popitem(last=False)
+
+
+async def serve_rebased_segment(
+    client: httpx.AsyncClient, session: "_Session", session_id: str, index: int, path: str,
+    params: dict, headers: dict,
+) -> Response:
+    """Segment *index* with GOP trimming (if boundary-trimmed) and Matroska timestamps moved back over cuts.
+
+    Guarantees:
+    - HTTP 206 Partial Content for Range: resumes (served byte-for-byte from a bounded cache when recent).
+    - Monotonicity & continuity guard: never allows a rebased segment to overlap the immediately
+      preceding served segment (which causes Apple TV retry loops) or leave a >500 ms forward gap
+      across a cut (which causes pauses).
+    - Non-Matroska segments (MPEG-TS) are served unchanged.
+    """
+    asked = next((v for k, v in headers.items() if k.lower() == "range"), "")
+    if asked and index in session.seg_cache:
+        cached_body, cached_headers, cached_mt = session.seg_cache[index]
+        return ranged_response(cached_body, asked, cached_headers, cached_mt)
+
+    plain = {k: v for k, v in headers.items() if k.lower() not in ("range", "if-range")}
+    upstream = await client.get(path, params=params, headers=plain)
+    if upstream.status_code != 200:
+        return Response(upstream.content, upstream.status_code, _response_headers(upstream))
+    body = upstream.content
+    resp_headers = _response_headers(upstream)
+    media_type = upstream.headers.get("content-type")
+
+    raw_start = first_cluster_time(body)
+    if raw_start is not None:
+        session.seeks_itself = True  # learned again after a restart, when no playlist is fetched
+        await measure_cut(client, session, session_id, index, body, path, params, plain)
+        base_delta = _rebase_delta_ms(session, index)
+        trimmed_set = set(session.trimmed)
+        prev_idx = _prev_kept_index(session, index)
+        prev_bounds = session.seg_bounds.get(prev_idx) if prev_idx is not None else None
+        crossed_cut = prev_idx is not None and (
+            prev_idx < index - 1 or prev_idx in trimmed_set or index in trimmed_set
+        )
+
+        if index in trimmed_set and session.ranges:
+            mkv_base = _detect_mkv_base_ms(session, raw_start, index)
+            cut_ranges_tc = [(rs + mkv_base, re + mkv_base) for rs, re in session.ranges]
+            res = trim_and_shift_clusters(body, cut_ranges_tc, base_delta)
+            if res is None:
+                logger.warning("Trimmed segment %s of session %s had no clean GOPs left; refusing", index, session_id)
+                return Response(status_code=403)
+            # Continuity guard against the immediately preceding served segment.
+            if prev_bounds is not None:
+                prev_end = prev_bounds[1]
+                if res.first_rebased_tc < prev_end - 50 or (crossed_cut and res.first_rebased_tc > prev_end + 500):
+                    new_delta = max(0, res.raw_first_kept_tc - prev_end)
+                    adj = new_delta - base_delta
+                    res2 = trim_and_shift_clusters(body, cut_ranges_tc, new_delta)
+                    if res2 is not None:
+                        res = res2
+                        _persist_delta_adjustment(session, index, adj)
+            session.trimmed_ms[index] = res.removed_ms
+            session.seg_bounds[index] = (res.first_rebased_tc, res.last_rebased_end)
+            body = res.data
+            if res.removed_ms > 0:
+                logger.info(
+                    "Trimmed segment %s of session %s: kept %d/%d GOP(s), cut %d ms inside segment",
+                    index, session_id, res.kept_gops, res.total_gops, res.removed_ms,
+                )
+        else:
+            if prev_bounds is not None:
+                prev_end = prev_bounds[1]
+                tentative_start = raw_start - base_delta
+                if tentative_start < prev_end - 50 or (crossed_cut and tentative_start > prev_end + 500):
+                    new_delta = max(0, raw_start - prev_end)
+                    adj = new_delta - base_delta
+                    _persist_delta_adjustment(session, index, adj)
+                    logger.info(
+                        "Continuity clamp on segment %s of session %s: delta %d -> %d ms (prev_end=%d)",
+                        index, session_id, base_delta, new_delta, prev_end,
+                    )
+                    base_delta = new_delta
+            shifted = shift_clusters(body, base_delta)
+            if shifted is None:
+                logger.warning("Segment %s of session %s: timestamps not shifted; served as is", index, session_id)
+            else:
+                body = shifted
+                end_tc = last_cluster_end_time(body)
+                start_tc = first_cluster_time(body)
+                if start_tc is not None and end_tc is not None:
+                    session.seg_bounds[index] = (start_tc, end_tc)
+
+        _cache_segment(session, index, body, resp_headers, media_type)
+
+    return ranged_response(body, asked, resp_headers, media_type)
 
 
 async def record_cut_played(session: "_Session", span: Range) -> int:
@@ -477,7 +936,7 @@ def static_ranges(ranges: list[Range]) -> RangesProvider:
     return provider
 
 
-def eligible_ranges(pre_ms: int = 3000, post_ms: int = 3000) -> VersionRangesProvider:
+def eligible_ranges(pre_ms: int = DEFAULT_CUT_BUFFER_MS, post_ms: int = DEFAULT_CUT_BUFFER_MS) -> VersionRangesProvider:
     """Provider of the ranges this viewer's settings would skip, widened by the usual buffers.
 
     When *version_id* is given, only that media version's segments are consulted.
@@ -594,7 +1053,10 @@ async def db_keyframes(rating_key: str, version_id: int | None = None) -> list[i
 
 
 def db_policy(
-    pre_ms: int = 3000, post_ms: int = 3000, unknown_user_filtered: bool = True, ignore_client: bool = True
+    pre_ms: int = DEFAULT_CUT_BUFFER_MS,
+    post_ms: int = DEFAULT_CUT_BUFFER_MS,
+    unknown_user_filtered: bool = True,
+    ignore_client: bool = True,
 ) -> Policy:
     """The production policy: filter switch and the viewer's own levels, for every client.
 
@@ -748,6 +1210,39 @@ def create_proxy_app(
             state["decisions"].popitem(last=False)
         return decision
 
+    async def _subtitle_session(request: Request, params: dict[str, str], stream_id: str) -> "tuple[_Session, str] | None":
+        """The cut stream a subtitle file was asked for, and its playlist, or None.
+
+        The Apple TV player sends only its token with this request, no client id; the newest cut
+        stream started with that token whose title owns the file is then the one.
+        """
+        client: httpx.AsyncClient = request.app.state.client
+        client_id = params.get("X-Plex-Client-Identifier") or request.headers.get("x-plex-client-identifier", "")
+        plex_token = params.get("X-Plex-Token") or request.headers.get("x-plex-token", "")
+        auth = {k: v for k, v in params.items() if k.lower().startswith("x-plex")}
+        headers = {k: v for k, v in _forward_headers(request).items() if k.lower() not in ("range", "if-range")}
+        for (owner, rating_key), sid in reversed(list(state["by_client"].items())):
+            session = state["sessions"].get(sid)
+            if session is None or not (owner == client_id if client_id else plex_token and session.token == plex_token):
+                continue
+            item = await client.get(f"/library/metadata/{rating_key}", params=auth, headers=headers)
+            if item.status_code != 200 or not re.search(rf"/library/streams/{stream_id}\b", item.text):
+                continue
+            playlist = await client.get(f"/video/:/transcode/universal/session/{sid}/base/index.m3u8",
+                                        params=auth, headers=headers)
+            if playlist.status_code != 200:
+                continue  # that stream has ended
+            if not session.spans and not session.trimmed:
+                edit = edit_playlist(playlist.text, session.ranges, session.offset_ms, session.keyframes)
+                session.spans, session.removed = edit.spans, edit.removed
+                session.trimmed, session.trimmed_est_ms, session.trimmed_spans = (
+                    edit.trimmed, edit.trimmed_est_ms, edit.trimmed_spans
+                )
+                session.after_cut = cut_boundaries(edit.removed)
+                await _save_session(sid, session)
+            return session, playlist.text
+        return None
+
     def _remap_progress(request: Request, params: dict[str, str]) -> None:
         """Translate a progress report from the shortened stream's time back to the film's.
 
@@ -768,9 +1263,10 @@ def create_proxy_app(
                 rating_key = match.group(1) if match else ""
             found = state["by_client"].get((client_id, rating_key))
             session = state["sessions"].get(found) if found else None
-        if session is None or not session.spans:
+        if session is None or (not session.spans and not session.trimmed_spans):
             return
-        params["time"] = str(edited_to_original(int(raw), session.spans))
+        duration = params.get("duration", "")
+        params["time"] = str(position_to_store(int(raw), int(duration) if duration.isdigit() else 0, session))
 
     async def _refuse_part(part_id: int, request: Request, params: dict[str, str]) -> bool:
         """True when a direct file request must be refused: its version/title is flagged for this viewer (#184, #233)."""
@@ -805,9 +1301,11 @@ def create_proxy_app(
         return decision.inject
 
     async def _note_segment(session_id: str, index: int) -> None:
-        """Record a played cut when the client asks for the first segment after it."""
+        """Record a played cut when the client asks for the first segment after it (or a trimmed segment)."""
         state["requests"].append({"session": session_id, "segment": index})
         played = await _get_session(session_id)
+        if played:
+            played.fetched.add(index)
         cut = played.after_cut.get(index) if played else None
         if played and cut is not None and cut not in played.recorded and cut < len(played.spans):
             played.recorded.add(cut)
@@ -815,6 +1313,13 @@ def create_proxy_app(
                 await record_cut_played(played, played.spans[cut])
             except Exception as exc:  # recording is bookkeeping; it must never break playback
                 logger.warning("Could not record a skip for session %s: %s", session_id, exc)
+        if played and index in played.trimmed and index not in played.trimmed_recorded and played.trimmed_spans:
+            played.trimmed_recorded.add(index)
+            for tspan in played.trimmed_spans:
+                try:
+                    await record_cut_played(played, tspan)
+                except Exception as exc:
+                    logger.warning("Could not record trimmed skip for session %s: %s", session_id, exc)
 
     @app.get("/_proxy/authorize")
     async def authorize(request: Request) -> Response:
@@ -844,7 +1349,10 @@ def create_proxy_app(
                 logger.info("Refused removed segment %s of session %s", seg.group(2), seg.group(1))
                 return Response(status_code=403)
             await _note_segment(seg.group(1), int(seg.group(2)))
-        return Response(status_code=204)
+            if sess and segment_needs_rebase(sess, int(seg.group(2))):
+                # nginx takes the bytes from this proxy, which trims/moves their timestamps back (#266).
+                return Response(status_code=204, headers={"X-Cleanplex-Upstream": "cleanplex_proxy"})
+        return Response(status_code=204, headers={"X-Cleanplex-Upstream": "cleanplex_plex"})
 
     @app.get("/_proxy/report")
     async def report() -> JSONResponse:
@@ -954,13 +1462,37 @@ def create_proxy_app(
                         client_title=params.get("X-Plex-Device-Name") or params.get("X-Plex-Product", ""),
                         keyframes=keyframes or None,
                         version_id=decision.version_id,
+                        token=params.get("X-Plex-Token") or request.headers.get("x-plex-token", ""),
                     )
                     if client_id:
+                        state["by_client"].pop((client_id, rating_key), None)  # keep the newest last
                         state["by_client"][(client_id, rating_key)] = session_id
                     await _save_session(session_id, state["sessions"][session_id])
 
         if full_path in _PROGRESS_PATHS:
             _remap_progress(request, params)
+
+        subtitle_file = _SUBTITLE_FILE.match(full_path)
+        if subtitle_file and request.method == "GET":
+            headers = {k: v for k, v in _forward_headers(request).items() if k.lower() not in ("range", "if-range")}
+            upstream = await client.get(full_path, params=params, headers=headers)
+            body = upstream.content
+            if upstream.status_code == 200:
+                try:
+                    found = await _subtitle_session(request, params, subtitle_file.group(1))
+                except httpx.HTTPError as exc:
+                    logger.warning("Subtitle file %s not re-timed: %s", subtitle_file.group(1), exc)
+                    found = None
+                if found:
+                    session, playlist = found
+                    cuts = (
+                        _merge_ranges(real_cuts(session) + session.trimmed_spans)
+                        if "#EXT-X-MAP" in playlist
+                        else _effective_spans(session)
+                    )
+                    body = retime_subtitle_file(body, cuts)
+                    logger.info("Re-timed subtitle file %s across %d cut(s)", subtitle_file.group(1), len(cuts))
+            return Response(body, upstream.status_code, _response_headers(upstream))
 
         if full_path == _SUBTITLES_PATH:
             sid = params.get("session") or request.headers.get("x-plex-session-identifier", "")
@@ -972,7 +1504,7 @@ def create_proxy_app(
                 return StreamingResponse(upstream.aiter_raw(), status_code=upstream.status_code,
                                          headers=_response_headers(upstream, decoded=False),
                                          background=BackgroundTask(upstream.aclose))
-            if not sub_session.spans:
+            if not sub_session.spans and not sub_session.trimmed:
                 # Subtitles can be asked for before the playlist; work out the cuts from it now.
                 pl = await client.get(f"/video/:/transcode/universal/session/{sid}/base/index.m3u8",
                                       params={k: v for k, v in params.items() if k.lower().startswith("x-plex")},
@@ -980,10 +1512,14 @@ def create_proxy_app(
                 if pl.status_code == 200:
                     edit = edit_playlist(pl.text, sub_session.ranges, sub_session.offset_ms, sub_session.keyframes)
                     sub_session.spans, sub_session.removed = edit.spans, edit.removed
+                    sub_session.trimmed, sub_session.trimmed_est_ms, sub_session.trimmed_spans = (
+                        edit.trimmed, edit.trimmed_est_ms, edit.trimmed_spans
+                    )
                     sub_session.after_cut = cut_boundaries(edit.removed)
                     await _save_session(sid, sub_session)
-            shifter = SubtitleShifter(sub_session.spans, sub_session.offset_ms)
-            logger.info("Re-timing subtitles for session %s across %d cut(s)", sid, len(sub_session.spans))
+            cuts = _effective_spans(sub_session)
+            shifter = SubtitleShifter(cuts, sub_session.offset_ms)
+            logger.info("Re-timing subtitles for session %s across %d cut(s)", sid, len(cuts))
 
             async def retimed():
                 async for chunk in upstream.aiter_text():
@@ -1008,17 +1544,33 @@ def create_proxy_app(
             if upstream.status_code != 200 or session is None:
                 return Response(upstream.content, upstream.status_code, _response_headers(upstream))
             edit = edit_playlist(upstream.text, session.ranges, session.offset_ms, session.keyframes)
+            session.seeks_itself = "#EXT-X-MAP" in upstream.text
             session.spans = edit.spans
             session.removed = edit.removed
+            session.trimmed = edit.trimmed
+            session.trimmed_est_ms = edit.trimmed_est_ms
+            session.trimmed_spans = edit.trimmed_spans
+            session.seg_dur_ms = edit.seg_dur_ms
             session.after_cut = cut_boundaries(edit.removed)
             await _save_session(variant.group(1), session)
-            logger.info("Edited playlist for session %s: removed %d segment(s), %d ms",
-                        variant.group(1), len(edit.removed), edit.removed_ms)
+            logger.info(
+                "Edited playlist for session %s (%s): removed %d segment(s), trimmed %d segment(s), %d ms",
+                variant.group(1), "mkv" if "#EXT-X-MAP" in upstream.text else "mpegts",
+                len(edit.removed), len(edit.trimmed), edit.removed_ms,
+            )
             return Response(edit.text, 200, _response_headers(upstream), media_type="application/vnd.apple.mpegurl")
 
         segment = _SEGMENT.match(full_path)
         if segment:
             await _note_segment(segment.group(1), int(segment.group(2)))
+            seg_session = await _get_session(segment.group(1))
+            if seg_session and int(segment.group(2)) in set(seg_session.removed):
+                return Response(status_code=403)
+            if seg_session and segment_needs_rebase(seg_session, int(segment.group(2))):
+                return await serve_rebased_segment(
+                    client, seg_session, segment.group(1), int(segment.group(2)), full_path, params,
+                    _forward_headers(request),
+                )
 
         body = await request.body()
         upstream_request = client.build_request(

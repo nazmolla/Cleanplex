@@ -57,7 +57,11 @@ def test_linux_and_docker_layout_is_found_from_preferences_xml(tmp_path, monkeyp
 def test_nginx_config_keeps_the_safety_rules():
     conf = frontdoor.render_nginx_conf(Path("/c.pem"), Path("/k.pem"))
     # Bytes never go through Python: segments and original files are proxied to Plex.
-    assert "auth_request /_cleanplex/segment;\n            proxy_pass http://cleanplex_plex;" in conf
+    # Every segment is checked first; its bytes come from Plex unless the proxy says it moves them (#266).
+    assert ("auth_request /_cleanplex/segment;\n"
+            "            auth_request_set $cleanplex_seg_from $upstream_http_x_cleanplex_upstream;\n"
+            "            proxy_pass http://$cleanplex_seg_upstream;") in conf
+    assert "default          cleanplex_plex;" in conf
     assert "auth_request /_cleanplex/authorize;\n            proxy_pass http://cleanplex_plex;" in conf
     # A client cannot smuggle its own X-Forwarded-For, and LAN viewers send none.
     assert "proxy_set_header X-Forwarded-For $cleanplex_xff;" in conf
