@@ -19,7 +19,7 @@ import httpx
 import cleanplex.plex_client as plex_mod
 
 from .frame_extractor import extract_frames_batch, extract_frames_window, get_duration_ms
-from . import events, segment_files, siglip_detector, verifier
+from . import events, gen4_detector, plex_summary, segment_files, siglip_detector, verifier
 from .segment_refine import REFINE_MAX_FRAMES, dense_hits  # noqa: F401 (REFINE_MAX_FRAMES is re-exported)
 from .logger import get_logger
 from . import database as db
@@ -47,7 +47,8 @@ PROGRESS_EVENT_INTERVAL_S = 2.0
 # redoing (thresholds, prompts, severity, thumbnails and bounds), so "rescan outdated titles"
 # can find what an older scanner finished (#138). 1: per-label thresholds, credits skip, SigLIP
 # credit prompts. 2: severity from labels. 3: dense re-sample of flagged windows.
-SCAN_VERSION = 4
+# 5: Gen 4 unified 1-fps dual-backbone + temporal scanner with tier-aware splitting.
+SCAN_VERSION = 5
 
 # Detection models are cached per thread (threading.local), so the number of
 # threads running inference is the number of model copies held in memory. A pool
@@ -927,6 +928,25 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
         total_duration_ms = sum(part_durations_ms)
         total_steps = max(1, total_duration_ms // step_ms)
         segments_inserted = 0
+        use_gen4 = getattr(config, "scanner_engine", "legacy") == "gen4"
+
+        if use_gen4:
+            segments_inserted, aborted = await _scan_parts_gen4(
+                plex_guid=plex_guid,
+                vid=vid,
+                title=title,
+                rating_key=rating_key,
+                all_parts=all_parts,
+                part_durations_ms=part_durations_ms,
+                total_duration_ms=total_duration_ms,
+                config=config,
+                window_exempt=window_exempt,
+            )
+            if aborted:
+                return
+            await db.update_scan_job_status(plex_guid, "done", progress=1.0, scan_version=SCAN_VERSION, version_id=vid)
+            logger.info("Gen 4 scan complete: %s — found %d segment(s)", title, segments_inserted)
+            return
 
         cluster_start_ms: int | None = None
         cluster_prev_ms: int = 0
@@ -1328,6 +1348,306 @@ async def _scanner_worker_loop(worker_id: int, get_config_fn) -> None:
             logger.info(f"Cleared force_scan for {plex_guid} (version={vid})")
 
         await asyncio.sleep(1)  # Brief pause between scans
+
+
+async def _scan_parts_gen4(
+    *,
+    plex_guid: str,
+    vid: int | None,
+    title: str,
+    rating_key: str,
+    all_parts: list[str],
+    part_durations_ms: list[int],
+    total_duration_ms: int,
+    config,
+    window_exempt: bool,
+) -> tuple[int, bool]:
+    """Scan all parts of a title at 1 fps using Gen 4 dual-backbone + temporal tier-aware splitting.
+
+    Returns (segments_inserted, aborted). Aborted is True when paused, skipped, or window closed.
+    """
+    import numpy as np
+
+    await asyncio.to_thread(gen4_detector.get_engine, getattr(config, "gen4_model_path", ""))
+
+    step_ms = 1000
+    frame_size = 512
+    batch_size = 32
+    hardware = bool(getattr(config, "hw_decode", True))
+    total_steps = max(1, total_duration_ms // step_ms)
+    credits_start_ms: int | None = None
+    if rating_key and bool(getattr(config, "ignore_credits", False)):
+        credits_start_ms = await _credits_start_ms(rating_key)
+
+    THUMBNAILS_DIR.mkdir(parents=True, exist_ok=True)
+    safe_guid = re.sub(r"[^\w\-]", "_", plex_guid)
+
+    ts_list: list[int] = []
+    jpeg_list: list[bytes] = []
+    jl_chunks: list[np.ndarray] = []
+    je_chunks: list[np.ndarray] = []
+    se_chunks: list[np.ndarray] = []
+    sz_chunks: list[np.ndarray] = []
+
+    batch_jpegs: list[bytes] = []
+    last_progress_event = 0.0
+    part_time_offset_ms = 0
+    model_path = getattr(config, "gen4_model_path", "")
+
+    async def _flush_batch() -> None:
+        if not batch_jpegs:
+            return
+        jl, je, se, sz = await asyncio.to_thread(gen4_detector.encode_batch_locked, list(batch_jpegs), model_path)
+        jl_chunks.append(jl)
+        je_chunks.append(je)
+        se_chunks.append(se)
+        sz_chunks.append(sz)
+        batch_jpegs.clear()
+
+    for part_file, part_duration_ms in zip(all_parts, part_durations_ms):
+        async with aclosing(extract_frames_batch(
+            part_file, step_ms, part_duration_ms, frame_size, hardware=hardware,
+        )) as frames:
+            async for frame_offset_ms, jpeg in frames:
+                offset_ms = part_time_offset_ms + frame_offset_ms
+                idx = offset_ms // step_ms
+
+                if plex_guid in _skip_requested_guids or (vid is not None and vid in _skip_requested_version_ids):
+                    _skip_requested_guids.discard(plex_guid)
+                    if vid is not None:
+                        _skip_requested_version_ids.discard(vid)
+                    logger.info("Gen 4 scan of '%s' skipped by user request", title)
+                    await db.release_scan_job(plex_guid, requeue=True, version_id=vid)
+                    await _notify_workers()
+                    return 0, True
+
+                if hold_active() or (_paused and not window_exempt):
+                    await db.release_scan_job(plex_guid, requeue=True, progress=idx / total_steps, version_id=vid)
+                    await _notify_workers()
+                    logger.info("Gen 4 scan paused mid-way through %s, re-queued", title)
+                    return 0, True
+
+                if idx % 15 == 0 and not window_exempt and not config.is_scan_window():
+                    await db.release_scan_job(plex_guid, requeue=True, progress=idx / total_steps, version_id=vid)
+                    await _notify_workers()
+                    logger.info("Scan window ended during Gen 4 scan of '%s', re-queued", title)
+                    if not _paused:
+                        pause_scanner()
+                    return 0, True
+
+                if credits_start_ms is not None and offset_ms >= credits_start_ms:
+                    continue
+
+                if jpeg:
+                    ts_list.append(offset_ms)
+                    jpeg_list.append(jpeg)
+                    batch_jpegs.append(jpeg)
+                    if len(batch_jpegs) >= batch_size:
+                        await _flush_batch()
+
+                progress = min(0.95, (idx + 1) / total_steps * 0.95)
+                if idx % 60 == 0:
+                    await db.update_scan_job_status(plex_guid, "scanning", progress=progress, version_id=vid)
+                now = time.monotonic()
+                if now - last_progress_event >= PROGRESS_EVENT_INTERVAL_S:
+                    last_progress_event = now
+                    events.publish("scan_progress", guid=plex_guid, progress=round(progress, 4))
+
+        part_time_offset_ms += part_duration_ms
+
+    await _flush_batch()
+    if not ts_list:
+        return 0, False
+
+    ts_arr = np.array(ts_list, dtype=np.int64)
+    sc_p, cd_p, labels = await asyncio.to_thread(
+        gen4_detector.score_sequence_locked,
+        ts_arr,
+        np.concatenate(jl_chunks, axis=0),
+        np.concatenate(je_chunks, axis=0),
+        np.concatenate(se_chunks, axis=0),
+        np.concatenate(sz_chunks, axis=0),
+        model_path,
+    )
+
+    segs = gen4_detector.split_timeline_into_tier_segments(
+        ts_arr,
+        sc_p,
+        cd_p,
+        labels,
+        severity_overrides=getattr(config, "label_severities", None),
+        label_thresholds=getattr(config, "gen4_label_thresholds", None),
+        enter_th=float(getattr(config, "gen4_enter_threshold", 0.45)),
+        hold_th=float(getattr(config, "gen4_hold_threshold", 0.28)),
+        same_tier_gap_s=int(getattr(config, "gen4_same_tier_gap_s", 4)),
+        dip_absorb_s=int(getattr(config, "gen4_dip_absorb_s", 4)),
+    )
+
+    inserted = 0
+    for seg in segs:
+        peak_jpeg = jpeg_list[seg["peak_idx"]]
+        thumb_name = (
+            f"{safe_guid}_v{vid}_{seg['start_ms']}.jpg"
+            if vid is not None
+            else f"{safe_guid}_{seg['start_ms']}.jpg"
+        )
+        thumb_full = THUMBNAILS_DIR / thumb_name
+        await asyncio.to_thread(thumb_full.write_bytes, peak_jpeg)
+        await db.insert_segment(
+            plex_guid=plex_guid,
+            title=title,
+            start_ms=seg["start_ms"],
+            end_ms=seg["end_ms"],
+            confidence=seg["confidence"],
+            thumbnail_path=str(thumb_full),
+            labels=seg["labels"],
+            category="nudity",
+            severity=seg["severity"],
+            source="scanner",
+            detector=gen4_detector.DETECTOR_ID,
+            thumbnail_ms=seg["thumbnail_ms"],
+            version_id=vid,
+            label_timeline=seg["label_timeline"],
+            mark_refined=True,
+        )
+        inserted += 1
+    if inserted:
+        events.publish("segments_changed", guid=plex_guid)
+    return inserted, False
+
+
+_rebucket_rescan_tasks: set[asyncio.Task] = set()
+
+
+async def _rescan_legacy_mixed_segments(segments: list[dict], overrides: dict[str, str]) -> None:
+    """Background targeted section-only re-scan for legacy segments whose labels split across tiers.
+
+    Never rescans whole movies: only samples [start_ms - 5s, end_ms + 5s] of each mixed-tier segment.
+    """
+    import numpy as np
+    from .config import Config
+
+    config = await Config.load()
+    if getattr(config, "scanner_engine", "legacy") != "gen4":
+        return
+    try:
+        await asyncio.to_thread(gen4_detector.get_engine, getattr(config, "gen4_model_path", ""))
+    except Exception as exc:
+        logger.warning("Cannot section-rescan legacy mixed-tier segments (Gen 4 unavailable): %s", exc)
+        return
+
+    THUMBNAILS_DIR.mkdir(parents=True, exist_ok=True)
+    hardware = bool(getattr(config, "hw_decode", True))
+    model_path = getattr(config, "gen4_model_path", "")
+    replaced_total = 0
+
+    for seg in segments:
+        path = seg.get("file_path") or ""
+        if not path or not await asyncio.to_thread(os.path.isfile, path):
+            continue
+        duration = int(seg.get("duration_ms") or 0) or (await get_duration_ms(path) or 0)
+        if not duration:
+            continue
+        lo_ms = max(0, int(seg["start_ms"]) - 5000)
+        hi_ms = min(duration, int(seg["end_ms"]) + 5000)
+        ts_l: list[int] = []
+        jp_l: list[bytes] = []
+        try:
+            async with aclosing(extract_frames_window(
+                path, lo_ms, hi_ms - lo_ms, 1000, 512, hardware=hardware,
+            )) as frames:
+                async for at_ms, jpeg in frames:
+                    if jpeg:
+                        ts_l.append(at_ms)
+                        jp_l.append(jpeg)
+        except Exception as exc:
+            logger.warning("Section-only rescan failed for segment %s: %s", seg.get("id"), exc)
+            continue
+        if not ts_l:
+            continue
+        jl, je, se, sz = await asyncio.to_thread(gen4_detector.encode_batch_locked, jp_l, model_path)
+        ts_arr = np.array(ts_l, dtype=np.int64)
+        sc_p, cd_p, labels = await asyncio.to_thread(gen4_detector.score_sequence_locked, ts_arr, jl, je, se, sz, model_path)
+        children = gen4_detector.split_timeline_into_tier_segments(
+            ts_arr, sc_p, cd_p, labels,
+            severity_overrides=overrides,
+            label_thresholds=getattr(config, "gen4_label_thresholds", None),
+            enter_th=float(getattr(config, "gen4_enter_threshold", 0.45)),
+            hold_th=float(getattr(config, "gen4_hold_threshold", 0.28)),
+            same_tier_gap_s=int(getattr(config, "gen4_same_tier_gap_s", 4)),
+            dip_absorb_s=int(getattr(config, "gen4_dip_absorb_s", 4)),
+        )
+        if not children:
+            continue
+        safe_guid = re.sub(r"[^\w\-]", "_", seg["plex_guid"])
+        vid = seg.get("version_id") or 0
+        for ch in children:
+            thumb_name = f"{safe_guid}_v{vid}_{ch['start_ms']}.jpg" if vid else f"{safe_guid}_{ch['start_ms']}.jpg"
+            thumb_full = THUMBNAILS_DIR / thumb_name
+            await asyncio.to_thread(thumb_full.write_bytes, jp_l[ch["peak_idx"]])
+            ch["thumbnail_path"] = str(thumb_full)
+            ch["detector"] = gen4_detector.DETECTOR_ID
+        await db.apply_rebucket_changes([], [(int(seg["id"]), children)])
+        replaced_total += 1
+        events.publish("segments_changed", guid=seg["plex_guid"])
+    if replaced_total:
+        logger.info("Section-only rescan split %d legacy mixed-tier segment(s)", replaced_total)
+
+
+async def rebucket_segments_for_severity_change(overrides: dict[str, str]) -> dict[str, int]:
+    """Re-derive severities and split mixed-tier segments after a label bucket edit.
+
+    1. Gen 4 segments with stored ``label_timeline`` re-split instantly in Python (0 video frames).
+    2. Single-tier segments whose bucket moved simply update their ``severity`` in SQLite.
+    3. Legacy segments without ``label_timeline`` whose labels now span >=2 tiers queue a
+       targeted section-only partial re-scan of ONLY those segments' time windows.
+    """
+    segs = await db.get_detector_segments_for_rebucket()
+    sev_updates: list[tuple[str, int]] = []
+    split_replacements: list[tuple[int, list[dict]]] = []
+    legacy_section_rescans: list[dict] = []
+    touched_guids: set[str] = set()
+
+    for seg in segs:
+        labels_csv = seg.get("labels") or ""
+        mixed = gen4_detector.segment_has_mixed_tiers(labels_csv, overrides)
+        if seg.get("label_timeline"):
+            new_sev = severity_for_labels(labels_csv, seg.get("severity") or "high", overrides)
+            if mixed or new_sev != seg.get("severity"):
+                children = gen4_detector.rebucket_segment_from_timeline(seg, overrides)
+                if children is not None and len(children) > 0:
+                    if len(children) == 1 and children[0]["severity"] == new_sev and children[0]["labels"] == labels_csv:
+                        if new_sev != seg.get("severity"):
+                            sev_updates.append((new_sev, int(seg["id"])))
+                            touched_guids.add(seg["plex_guid"])
+                    else:
+                        split_replacements.append((int(seg["id"]), children))
+                        touched_guids.add(seg["plex_guid"])
+                elif new_sev != seg.get("severity"):
+                    sev_updates.append((new_sev, int(seg["id"])))
+                    touched_guids.add(seg["plex_guid"])
+        else:
+            new_sev = severity_for_labels(labels_csv, seg.get("severity") or "high", overrides)
+            if new_sev != seg.get("severity"):
+                sev_updates.append((new_sev, int(seg["id"])))
+                touched_guids.add(seg["plex_guid"])
+            if mixed:
+                legacy_section_rescans.append(seg)
+
+    n_upd, n_split = await db.apply_rebucket_changes(sev_updates, split_replacements)
+    for g in touched_guids:
+        events.publish("segments_changed", guid=g)
+
+    if legacy_section_rescans:
+        task = asyncio.create_task(_rescan_legacy_mixed_segments(legacy_section_rescans, overrides))
+        _rebucket_rescan_tasks.add(task)
+        task.add_done_callback(_rebucket_rescan_tasks.discard)
+
+    logger.info(
+        "Rebucket complete: %d severity update(s), %d instant timeline split(s), %d legacy section rescan(s) queued",
+        n_upd, n_split, len(legacy_section_rescans),
+    )
+    return {"updated": n_upd, "split": n_split, "section_rescans_queued": len(legacy_section_rescans)}
 
 
 async def scanner_loop(get_config_fn) -> None:

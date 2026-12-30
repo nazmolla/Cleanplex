@@ -227,7 +227,7 @@ http {{
         location ~ ^/library/streams/\\d+ {{ proxy_pass http://cleanplex_proxy; }}
 
         # Video segments: bytes from Plex; Python notes the request (played cuts) and says where the
-        # bytes come from: Plex, or itself for the segments after a cut, whose Matroska timestamps it moves.
+        # bytes come from: Plex, or itself for trimmed/post-cut segments whose Matroska timestamps it moves.
         location ~ ^/video/:/transcode/universal/session/[^/]+/base/\\d+\\.ts$ {{
             auth_request /_cleanplex/segment;
             auth_request_set $cleanplex_seg_from $upstream_http_x_cleanplex_upstream;

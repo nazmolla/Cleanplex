@@ -24,6 +24,16 @@ class Config:
     post_buffer_ms: int = 3000
     scan_step_ms: int = 5000
     scan_workers: int = 2
+    # Scanner backend: "legacy" (NudeNet + SigLIP + Verifier) or "gen4" (unified 1-fps dual-backbone + temporal).
+    scanner_engine: str = "legacy"
+    gen4_model_path: str = ""
+    gen4_enter_threshold: float = 0.45
+    gen4_hold_threshold: float = 0.28
+    gen4_same_tier_gap_s: int = 4
+    gen4_dip_absorb_s: int = 4
+    gen4_label_thresholds: dict[str, float] = field(default_factory=dict)
+    # Editable per-label severity bucket overrides: {LABEL: "high"|"medium"|"low"|"minimal"|"none"}.
+    label_severities: dict[str, str] = field(default_factory=dict)
     nudenet_model: str = "320n"
     nudenet_model_path: str = ""
     segment_gap_ms: int = 12000
@@ -92,6 +102,15 @@ class Config:
                     continue
             return out
 
+        def _severities(val: str) -> dict[str, str]:
+            try:
+                parsed = json.loads(val)
+            except Exception:
+                return {}
+            if not isinstance(parsed, dict):
+                return {}
+            return {str(k): str(v) for k, v in parsed.items() if isinstance(v, str)}
+
         return cls(
             plex_url=s.get("plex_url", ""),
             plex_token=s.get("plex_token", ""),
@@ -99,6 +118,14 @@ class Config:
             confidence_threshold=float(s.get("confidence_threshold", "0.6")),
             label_thresholds=_thresholds(s.get("label_thresholds", "{}")),
             siglip_label_thresholds=_thresholds(s.get("siglip_label_thresholds", "{}")),
+            scanner_engine=s.get("scanner_engine", "legacy") or "legacy",
+            gen4_model_path=s.get("gen4_model_path", ""),
+            gen4_enter_threshold=float(s.get("gen4_enter_threshold", "0.45")),
+            gen4_hold_threshold=float(s.get("gen4_hold_threshold", "0.28")),
+            gen4_same_tier_gap_s=max(0, int(s.get("gen4_same_tier_gap_s", "4"))),
+            gen4_dip_absorb_s=max(0, int(s.get("gen4_dip_absorb_s", "4"))),
+            gen4_label_thresholds=_thresholds(s.get("gen4_label_thresholds", "{}")),
+            label_severities=_severities(s.get("label_severities", "{}")),
             skip_buffer_ms=int(s.get("skip_buffer_ms", "3000")),
             # Fall back to skip_buffer_ms so a settings row written before the split
             # still governs both edges rather than silently reverting to the default.
@@ -136,6 +163,10 @@ class Config:
     def siglip_threshold_for(self, label: str) -> float:
         """SigLIP score a hit tagged *label* must reach: its override, else the global one."""
         return self.siglip_label_thresholds.get(label, self.siglip_threshold)
+
+    def gen4_threshold_for(self, label: str) -> float:
+        """Gen 4 enter threshold for *label*: its override, else gen4_enter_threshold."""
+        return self.gen4_label_thresholds.get(label, self.gen4_enter_threshold)
 
     def is_configured(self) -> bool:
         return bool(self.plex_url and self.plex_token)

@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { AlertTriangle, Play, Tv2, SkipForward, Trash2 } from 'lucide-react'
+import { AlertTriangle, Film, Play, Square, Tv2, SkipForward, Trash2 } from 'lucide-react'
 import { api } from '../../api/client'
 import HoverPreview from '../HoverPreview'
 import ThumbnailTime from '../ThumbnailTime'
@@ -9,7 +9,8 @@ import RelabelButton from '../RelabelButton'
 import { toast } from '../Toast'
 import { parseDbTimestamp } from '../../utils/dbTime'
 import SafeImg from './SafeImg'
-import { Segment, msToTimecode, segmentLabels, shortLabel } from './model'
+import { LabelChips, SeverityBadge } from '../LabelChip'
+import { Segment, msToTimecode, segmentLabels } from './model'
 import { useT } from '../../i18n'
 
 interface Props {
@@ -31,6 +32,7 @@ export default function SegmentCard({ seg, onPreview, onChange, onDeleted, capti
   const { t, formatDate } = useT()
   const [jumping, setJumping] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [looping, setLooping] = useState(false)
 
   const jump = async () => {
     setJumping(true)
@@ -60,28 +62,48 @@ export default function SegmentCard({ seg, onPreview, onChange, onDeleted, capti
 
   return (
     <div className={`flex flex-col bg-hayaa-card border rounded-xl overflow-hidden ${seg.false_positive ? 'border-amber-400/30' : 'border-hayaa-border'}`}>
-      <button
-        onClick={() => onPreview(seg)}
-        aria-label={t('seg_play_aria', { time: msToTimecode(seg.start_ms) })}
-        title={t('seg_play_title')}
-        className="group block w-full text-start"
-      >
-        <HoverPreview src={seg.hover_url} fit="contain" className={`aspect-video bg-black ${seg.false_positive ? '[&_img]:brightness-50 [&_video]:brightness-50' : ''}`}>
-          {seg.has_thumbnail ? (
-            <SafeImg src={seg.thumbnail_url} alt={t('analytics_flagged_frame')} fit="contain" iconSize={28} className="w-full h-full bg-black" />
-          ) : (
-            <div className="w-full h-full flex items-center justify-center text-faint"><AlertTriangle size={28} /></div>
-          )}
-          <div className="absolute bottom-1 start-1 bg-black/70 text-xs text-gray-200 px-1.5 py-0.5 rounded">
-            {Math.round(seg.confidence * 100)}%
-          </div>
-          <ThumbnailTime ms={seg.thumbnail_ms} />
-          {/* Play hint only on hover, so the frame stays clean while scanning a grid. */}
-          <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity pointer-events-none">
-            <span className="rounded-full bg-black/60 p-3 text-white"><Play size={22} /></span>
-          </div>
-        </HoverPreview>
-      </button>
+      <div className="relative w-full">
+        <button
+          type="button"
+          onClick={() => onPreview(seg)}
+          aria-label={t('seg_play_aria', { time: msToTimecode(seg.start_ms) })}
+          title={t('seg_play_title')}
+          className="group block w-full text-start"
+        >
+          <HoverPreview src={seg.hover_url} playing={looping} fit="contain" className={`aspect-video bg-black ${seg.false_positive ? '[&_img]:brightness-50 [&_video]:brightness-50' : ''}`}>
+            {seg.has_thumbnail ? (
+              <SafeImg src={seg.thumbnail_url} alt={t('analytics_flagged_frame')} fit="contain" iconSize={28} className="w-full h-full bg-black" />
+            ) : (
+              <div className="w-full h-full flex items-center justify-center text-faint"><AlertTriangle size={28} /></div>
+            )}
+            <div className="absolute bottom-1 start-1 bg-black/70 text-xs text-gray-200 px-1.5 py-0.5 rounded">
+              {Math.round(seg.confidence * 100)}%
+            </div>
+            <ThumbnailTime ms={seg.thumbnail_ms} />
+            {/* Play hint only on hover, so the frame stays clean while scanning a grid. */}
+            <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity pointer-events-none">
+              <span className="rounded-full bg-black/60 p-3 text-white"><Play size={22} /></span>
+            </div>
+          </HoverPreview>
+        </button>
+        {seg.hover_url && (
+          <button
+            type="button"
+            onClick={() => setLooping(v => !v)}
+            aria-pressed={looping}
+            aria-label={t('hover_quick_aria')}
+            title={looping ? t('hover_quick_stop') : t('hover_quick_play')}
+            className={`absolute bottom-1.5 end-1.5 z-10 inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium border backdrop-blur-sm transition-colors ${
+              looping
+                ? 'bg-hayaa-gold text-black border-hayaa-gold shadow'
+                : 'bg-black/75 text-gray-100 border-white/20 hover:bg-black/90'
+            }`}
+          >
+            {looping ? <Square size={10} className="fill-current" aria-hidden="true" /> : <Film size={12} aria-hidden="true" />}
+            <span>{looping ? t('hover_quick_stop') : t('hover_quick_play')}</span>
+          </button>
+        )}
+      </div>
 
       <div className="flex-1 p-3 space-y-1.5 min-w-0">
         {caption && <div className="text-sm text-gray-100 truncate">{caption}</div>}
@@ -95,14 +117,13 @@ export default function SegmentCard({ seg, onPreview, onChange, onDeleted, capti
           <span className="text-xs text-muted">{t('common_seconds_short', { count: Math.round((seg.end_ms - seg.start_ms) / 1000) })}</span>
         </div>
         <div className="flex flex-wrap items-center gap-1">
+          <SeverityBadge severity={seg.severity} />
           <SegmentOriginBadge seg={seg} />
           {seg.false_positive && <FalsePositiveTag autoRejected={seg.auto_rejected} />}
-          {labels.map(label => (
-            <span key={label} className="text-xs px-1.5 py-0.5 rounded bg-red-500/20 text-red-300 border border-red-500/30" title={label}>
-              {shortLabel(label, t)}
-            </span>
-          ))}
         </div>
+        {labels.length > 0 && (
+          <LabelChips labels={labels} maxVisible={5} size="xs" />
+        )}
         {seg.created_at && <p className="text-xs text-muted">{t('seg_detected_at', { date: formatDate(parseDbTimestamp(seg.created_at)) })}</p>}
       </div>
 
@@ -113,7 +134,7 @@ export default function SegmentCard({ seg, onPreview, onChange, onDeleted, capti
         <button onClick={jump} disabled={jumping} title={t('analytics_jump_seg')} aria-label={t('analytics_jump_seg')} className="p-2 text-gray-400 hover:text-hayaa-gold hover:bg-hayaa-gold/10 rounded-lg transition-colors disabled:opacity-40">
           <SkipForward size={16} />
         </button>
-        <RelabelButton seg={seg} onChange={(_, l) => onChange({ ...seg, labels: l })} />
+        <RelabelButton seg={seg} onChange={(_, l, sev) => onChange({ ...seg, labels: l, ...(sev ? { severity: sev } : {}) })} />
         <FalsePositiveButton seg={seg} onChange={(_, fp) => onChange({ ...seg, false_positive: fp, auto_rejected: fp ? seg.auto_rejected : false })} />
         <button onClick={remove} disabled={deleting} title={t('analytics_delete_seg')} aria-label={t('analytics_delete_seg')} className="p-2 text-gray-400 hover:text-red-400 hover:bg-red-400/10 rounded-lg transition-colors disabled:opacity-40">
           <Trash2 size={16} />

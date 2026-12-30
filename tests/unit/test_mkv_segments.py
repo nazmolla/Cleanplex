@@ -244,3 +244,144 @@ def test_other_range_forms():
     assert ask("bytes=10-") == (416, b"", "bytes */10")
     assert ask("bytes=0-1,4-5") == (200, b"0123456789", None)
     assert ask("") == (200, b"0123456789", None)
+
+
+# ── Option 1 (tighter buffer), Option 2 (GOP-level MKV Cluster trimming), and anti-freeze hardening ──
+
+def _simple_block(track: int, rel_ms: int, keyframe: bool, payload: bytes = b"V") -> bytes:
+    """Build one Matroska SimpleBlock (0xA3) with track vint, signed int16 rel_ms, flags, and payload."""
+    flags = 0x80 if keyframe else 0x00
+    body = _vint(track) + int(rel_ms).to_bytes(2, "big", signed=True) + bytes([flags]) + payload
+    return b"\xa3" + _vint(len(body)) + body
+
+
+def _av_cluster(time_ms: int, video_kf: bool, video_track: int = 1, audio_track: int = 2) -> bytes:
+    """One Cluster holding a video SimpleBlock + an audio SimpleBlock (audio always keyframe=True)."""
+    blocks = (
+        _simple_block(video_track, 0, video_kf, b"VID")
+        + _simple_block(video_track, 42, False, b"PFR")
+        + _simple_block(audio_track, 0, True, b"AUD")
+    )
+    return _cluster(time_ms, time_len=3, blocks=blocks)
+
+
+def test_option1_default_cut_buffer_is_500ms():
+    from cleanplex.stream_proxy import DEFAULT_CUT_BUFFER_MS
+    assert DEFAULT_CUT_BUFFER_MS == 500
+
+
+def test_option2_trim_leading_trailing_and_mid_segment_gops_preserve_valid_crcs():
+    from cleanplex.mkv_segments import parse_clusters, trim_and_shift_clusters
+
+    # Build a 10 s segment with 4 GOPs (at 20s, 22.5s, 25s, 27.5s), audio on track 1 and video on track 2!
+    seg = (
+        _av_cluster(20_000, True, video_track=2, audio_track=1)
+        + _av_cluster(21_000, False, video_track=2, audio_track=1)
+        + _av_cluster(22_500, True, video_track=2, audio_track=1)
+        + _av_cluster(23_500, False, video_track=2, audio_track=1)
+        + _av_cluster(25_000, True, video_track=2, audio_track=1)
+        + _av_cluster(26_000, False, video_track=2, audio_track=1)
+        + _av_cluster(27_500, True, video_track=2, audio_track=1)
+        + _av_cluster(28_500, False, video_track=2, audio_track=1)
+    )
+
+    # 1. Trailing trim: cut starts at 26s -> keeps GOP 0 (20-22.5s) and GOP 1 (22.5-25s), drops GOP 2 & 3.
+    trail = trim_and_shift_clusters(seg, [(26_000, 32_000)], base_delta_ms=0)
+    assert trail is not None
+    assert trail.kept_gops == 2 and trail.total_gops == 4
+    assert [c.time_ms for c in parse_clusters(trail.data)] == [20_000, 21_000, 22_500, 23_500]
+    assert _crcs_valid(trail.data)
+
+    # 2. Leading trim: cut ends at 23s -> drops GOP 0 & 1, keeps GOP 2 & 3 shifted back by 5000ms.
+    lead = trim_and_shift_clusters(seg, [(15_000, 23_000)], base_delta_ms=10_000)
+    assert lead is not None
+    assert lead.kept_gops == 2 and lead.removed_ms == 5_000
+    assert [c.time_ms for c in parse_clusters(lead.data)] == [10_000, 11_000, 12_500, 13_500]
+    assert _crcs_valid(lead.data)
+
+    # 3. Mid-segment cut: cut 23s-24s -> drops ONLY GOP 1 (22.5s-25s), keeps GOP 0 + GOP 2 & 3 seamlessly closed!
+    mid = trim_and_shift_clusters(seg, [(23_000, 24_000)], base_delta_ms=0)
+    assert mid is not None
+    assert mid.kept_gops == 3 and mid.removed_ms == 2_500
+    assert [c.time_ms for c in parse_clusters(mid.data)] == [20_000, 21_000, 22_500, 23_500, 25_000, 26_000]
+    assert _crcs_valid(mid.data)
+
+
+def test_option2_edit_playlist_keeps_boundary_mkv_segment_with_clean_interior_gop():
+    # Keyframes every 2.5 s -> every 10 s segment has 4 GOPs.
+    kfs = [i * 2_500 for i in range(40)]
+    pl = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"header\"\n#EXT-X-TARGETDURATION:10\n"
+    for i in range(6):
+        pl += f"#EXTINF:10, nodesc\n{i:05d}.ts\n"
+    # Short 2 s cut at 17.5s-19.5s (inside end of segment 1: 10s-20s).
+    # Segment 1 has guaranteed clean GOPs [12.5s-15s] and [15s-17.5s] strictly inside [11.5s, 18.5s]!
+    edit = edit_playlist(pl, [(17_500, 19_500)], offset_ms=0, keyframes=kfs)
+    assert 1 in edit.trimmed
+    assert 1 not in edit.removed
+    assert "00001.ts" in edit.text
+    assert edit.trimmed_est_ms[1] > 0
+
+
+def test_option2_serve_trimmed_segment_with_plex_10s_offset_and_seamless_next_segment():
+    # Keyframes every 2.5 s; Plex MKV timestamps carry +10,000 ms base offset!
+    kfs = [i * 2_500 for i in range(20)]
+    session = _Session(
+        "74311", 0,
+        ranges=[(17_600, 19_400)],
+        keyframes=kfs,
+        trimmed=[1],
+        trimmed_est_ms={1: 2_500},
+        trimmed_spans=[(17_500, 20_000)],
+    )
+    # Segment 1 (film 10s-20s -> MKV tc 20s-30s) has 4 GOPs; only last GOP (27.5s-30s = film 17.5s-20s) is flagged.
+    seg1 = (
+        _av_cluster(20_000, True) + _av_cluster(21_000, False)
+        + _av_cluster(22_500, True) + _av_cluster(23_500, False)
+        + _av_cluster(25_000, True) + _av_cluster(26_000, False)
+        + _av_cluster(27_500, True) + _av_cluster(28_500, False)
+    )
+    # Segment 2 (film 20s-30s -> MKV tc 30s-40s).
+    seg2 = _av_cluster(30_000, True) + _av_cluster(32_500, True)
+
+    resp1, _ = _serve(session, {1: seg1}, 1)
+    assert resp1.status_code == 200
+    assert session.mkv_base_ms == 10_000
+    assert session.trimmed_ms[1] > 0
+    # Segment 1 kept 3 clean GOPs (20s..26s), dropped 27.5s-28.5s.
+    assert first_cluster_time(resp1.body) == 20_000
+    assert len(resp1.body) < len(seg1)
+
+    # Range resume on trimmed segment 1 returns exact matching 206 bytes from seg_cache!
+    async def run_range():
+        async with httpx.AsyncClient(base_url="http://plex", transport=httpx.MockTransport(
+                lambda r: httpx.Response(500))) as client:
+            return await serve_rebased_segment(client, session, "sid", 1, "/base/00001.ts", {}, {"Range": "bytes=10-29"})
+
+    part = asyncio.run(run_range())
+    assert part.status_code == 206 and part.body == resp1.body[10:30]
+
+    # Segment 2 must start seamlessly right after trimmed segment 1's end (no overlap, no multi-second pause!).
+    resp2, _ = _serve(session, {2: seg2}, 2)
+    assert resp2.status_code == 200
+    seg1_end = session.seg_bounds[1][1]
+    seg2_start = first_cluster_time(resp2.body)
+    assert abs(seg2_start - seg1_end) <= 500
+
+
+def test_continuity_guard_prevents_overlap_after_mid_session_transcoder_restart():
+    # Suppose segment 124 was served cleanly (rebased 1200s..1210s), then Plex restarted the transcoder
+    # so segment 125 unexpectedly starts at raw 1242s instead of 1247s (would overlap 124 by 5s!).
+    session = _Session("74311", 0, spans=[(1_200_000, 1_240_000)], removed=[120, 121, 122, 123])
+    session.measured = {0: 37_371}
+    seg124 = _cluster(1_237_571) + _cluster(1_247_000)  # rebased -> 1_200_200 .. 1_209_671
+    seg125_restarted = _cluster(1_242_000) + _cluster(1_252_000)  # raw 1_242_000 - 37_371 = 1_204_629 (< 1_209_671 overlap!)
+    seg126 = _cluster(1_254_000)
+
+    r124, _ = _serve(session, {124: seg124}, 124)
+    end124 = session.seg_bounds[124][1]
+    r125, _ = _serve(session, {125: seg125_restarted}, 125)
+    start125 = first_cluster_time(r125.body)
+    assert start125 >= end124  # anti-overlap clamp prevents Apple TV 12x retry loop!
+    # Following segment 126 inherits the clamped drift so it doesn't jump or overlap either.
+    r126, _ = _serve(session, {126: seg126}, 126)
+    assert first_cluster_time(r126.body) >= session.seg_bounds[125][1]

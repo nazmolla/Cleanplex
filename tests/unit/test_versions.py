@@ -406,7 +406,8 @@ async def test_stream_proxy_decides_copies_and_refuses_parts_per_version(setup_d
     pol = stream_proxy.db_policy(ignore_client=True)
     d_1080 = await stream_proxy.decide(pol, "88", "cli", "10.0.0.2", "", version_id=v1080["id"])
     d_4k = await stream_proxy.decide(pol, "88", "cli", "10.0.0.2", "", version_id=v4k["id"])
-    assert d_1080.inject is True and d_1080.ranges == [(7000, 18000)]
+    buf = stream_proxy.DEFAULT_CUT_BUFFER_MS
+    assert d_1080.inject is True and d_1080.ranges == [(10_000 - buf, 15_000 + buf)]
     assert d_4k.inject is False
 
     # Copy-mode keyframes are version-scoped (1080p indexed -> keyframes; 4K unindexed -> None)

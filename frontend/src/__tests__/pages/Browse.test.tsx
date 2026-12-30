@@ -52,7 +52,7 @@ let movieList: typeof movies
 function renderAt(url = '/browse') {
   return render(<MemoryRouter initialEntries={[url]}><Browse /></MemoryRouter>)
 }
-const titleCalls = (lib: string) => mockApi.get.mock.calls.filter(([p]: [string]) => p === `/api/libraries/${lib}/titles`).length
+const titleCalls = (lib: string) => mockApi.get.mock.calls.filter(([p]: [string]) => p === `/api/libraries/${lib}/titles` || p.startsWith(`/api/libraries/${lib}/titles?`)).length
 
 beforeEach(() => {
   // shouldAdvanceTime lets the real clock keep moving under the fake timers, so
@@ -70,8 +70,9 @@ beforeEach(() => {
   mockApi.get.mockImplementation((path: string) => {
     if (path.includes('scanner-status')) return Promise.resolve(scanner)
     if (path === '/api/libraries') return Promise.resolve({ libraries })
-    if (path === '/api/libraries/lib1/titles') return Promise.resolve({ titles: movieList, actor_photos: { 'Ann Actor': '/photo/ann' } })
-    if (path === '/api/libraries/lib2/titles') return Promise.resolve({ titles: episodes })
+    if (path === '/api/libraries/lib1/titles' || path.startsWith('/api/libraries/lib1/titles?')) return Promise.resolve({ titles: movieList, actor_photos: { 'Ann Actor': '/photo/ann' } })
+    if (path === '/api/libraries/lib2/titles' || path.startsWith('/api/libraries/lib2/titles?')) return Promise.resolve({ titles: episodes })
+    if (path.endsWith('/actor-photos')) return Promise.resolve({ actor_photos: { 'Ann Actor': '/photo/ann' } })
     if (path === '/api/settings') return Promise.resolve(settings)
     if (path.startsWith('/api/markers/libraries/')) return Promise.resolve({ titles: [{ ...movies[0], marker_count: 2 }], cached: true })
     if (path.startsWith('/api/markers/titles/')) return Promise.resolve({ markers: [] })
@@ -126,7 +127,7 @@ describe('Browse levels (#207, #208)', () => {
     renderAt('/browse?lib=lib1')
     const name = await screen.findByTitle('Show segments of Movie A')
     fireEvent.click(name)
-    await waitFor(() => expect(mockApi.post).toHaveBeenCalledWith('/api/titles/segments/batch', { guids: ['g1'] }))
+    await waitFor(() => expect(mockApi.post).toHaveBeenCalledWith('/api/titles/segments/batch', { guids: ['g1'] }, expect.objectContaining({ signal: expect.any(AbortSignal) })))
     expect(name).toHaveAttribute('aria-expanded', 'true')
     expect(screen.getByRole('tab', { name: 'Titles' })).toHaveAttribute('aria-selected', 'true')
   })
@@ -349,7 +350,7 @@ describe('Browse actions (#207)', () => {
 describe('Browse segments view (#207, #208)', () => {
   it('lists the segments of the matching titles at library level as rows', async () => {
     renderAt('/browse?lib=lib1&view=segments')
-    await waitFor(() => expect(mockApi.post).toHaveBeenCalledWith('/api/titles/segments/batch', { guids: ['g1'] }))
+    await waitFor(() => expect(mockApi.post).toHaveBeenCalledWith('/api/titles/segments/batch', { guids: ['g1'] }, expect.objectContaining({ signal: expect.any(AbortSignal) })))
     expect(await screen.findByText('2 segments in 1 title')).toBeInTheDocument()
     expect(screen.getAllByRole('button', { name: /^Play segment/ })).toHaveLength(2)
 

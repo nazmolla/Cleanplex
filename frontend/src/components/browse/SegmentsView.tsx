@@ -3,14 +3,15 @@ import { api } from '../../api/client'
 import Modal from '../Modal'
 import SegmentPlayer from '../SegmentPlayer'
 import SkipFileImport from '../SkipFileImport'
+import { LabelChips, SeverityBadge } from '../LabelChip'
 import SegmentRow from './SegmentRow'
 import { Segment, SegmentFilters, Title, msToTimecode, segmentLabels, segmentOrigin, segmentPasses, versionLabel } from './model'
 import { useT } from '../../i18n'
 
-// Guids per batch request: keeps one request's SQL parameter list and reply size bounded.
-const BATCH_GUIDS = 300
+// Guids per batch request: keeps each JSON reply bounded even with dense Gen 4 segments.
+const BATCH_GUIDS = 40
 // Segment rows rendered at first and added per "Show more": each row holds a frame.
-const PAGE = 80
+const PAGE = 40
 
 const countKey = (t: Title) =>
   `${t.segment_count}:${t.false_positive_count ?? 0}:${(t.versions ?? []).map(v => `${v.id}:${v.segment_count}`).join(',')}`
@@ -47,6 +48,7 @@ export default function SegmentsView({
   const fetchedAt = useRef<Record<string, string>>({})
   const [loading, setLoading] = useState(false)
   const [failed, setFailed] = useState(false)
+  const [retryNonce, setRetryNonce] = useState(0)
   const [limit, setLimit] = useState(PAGE)
   const [previewSeg, setPreviewSeg] = useState<Segment | null>(null)
   const [showImport, setShowImport] = useState(false)
@@ -68,6 +70,7 @@ export default function SegmentsView({
   useEffect(() => {
     const need = withSegments.filter(t => fetchedAt.current[t.plex_guid] !== countKey(t))
     if (need.length === 0) return
+    const controller = new AbortController()
     let cancelled = false
     setLoading(true)
     setFailed(false)
@@ -75,7 +78,11 @@ export default function SegmentsView({
       try {
         for (let i = 0; i < need.length && !cancelled; i += BATCH_GUIDS) {
           const chunk = need.slice(i, i + BATCH_GUIDS)
-          const d = await api.post<{ segments: Segment[] }>('/api/titles/segments/batch', { guids: chunk.map(t => t.plex_guid) })
+          const d = await api.post<{ segments: Segment[] }>(
+            '/api/titles/segments/batch',
+            { guids: chunk.map(t => t.plex_guid) },
+            { signal: controller.signal },
+          )
           if (cancelled) return
           const byGuid: Record<string, Segment[]> = Object.fromEntries(chunk.map(t => [t.plex_guid, []]))
           for (const seg of d.segments) byGuid[seg.plex_guid]?.push(seg)
@@ -83,13 +90,16 @@ export default function SegmentsView({
           setSegs(prev => ({ ...prev, ...byGuid }))
         }
       } catch {
-        if (!cancelled) setFailed(true)
+        if (!cancelled && !controller.signal.aborted) setFailed(true)
       } finally {
         if (!cancelled) setLoading(false)
       }
     })()
-    return () => { cancelled = true }
-  }, [wanted])
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [wanted, retryNonce])
 
   // A new scope or new filters start from the first page again.
   const scopeKey = withSegments.map(t => t.plex_guid).join('|')
@@ -194,7 +204,18 @@ export default function SegmentsView({
         )}
       </div>
 
-      {failed && <p className="text-sm text-red-400">{tr('segs_load_error')}</p>}
+      {failed && (
+        <div className="flex flex-wrap items-center gap-2 text-sm text-red-400">
+          <span>{tr('segs_load_error')}</span>
+          <button
+            type="button"
+            onClick={() => setRetryNonce(n => n + 1)}
+            className="btn-outline text-xs py-1 px-2.5 text-red-200 border-red-400/40"
+          >
+            {tr('common_retry')}
+          </button>
+        </div>
+      )}
       {!loading && !failed && total === 0 && (
         <p className="text-sm text-muted py-8 text-center">
           {inScope.length > 0 ? tr('segs_none_matching') : tr('segs_none_here')}
@@ -234,7 +255,13 @@ export default function SegmentsView({
       {previewSeg && (
         <Modal
           title={tr('segs_preview_title')}
-          subtitle={<><span dir="ltr">{msToTimecode(previewSeg.start_ms)} → {msToTimecode(previewSeg.end_ms)}</span> · {tr('segs_preview_subtitle')}</>}
+          subtitle={
+            <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+              <span dir="ltr">{msToTimecode(previewSeg.start_ms)} → {msToTimecode(previewSeg.end_ms)}</span>
+              <SeverityBadge severity={previewSeg.severity} />
+              <LabelChips labels={segmentLabels(previewSeg)} size="xxs" />
+            </div>
+          }
           size="xl"
           onClose={() => setPreviewSeg(null)}
         >

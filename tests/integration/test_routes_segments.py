@@ -161,6 +161,27 @@ async def test_get_titles_in_library_returns_actor_photos_as_plex_image_paths(ht
     path = resp.json()["actor_photos"]["Jane"]
     assert path.startswith("/photo/:/transcode?") and "url=https%3A%2F%2Fmetadata-static.plex.tv%2Fp%2Fjane.jpg" in path
 
+    # Compact mode omits actor_photos and deduplicates cast into cast_by_key; /actor-photos serves them lazily.
+    with patch("cleanplex.web.routes.segments.plex_mod.get_client", return_value=make_mock_plex_client()):
+        compact = await http_client.get("/api/libraries/lib1/titles?compact=1")
+    cdata = compact.json()
+    assert "actor_photos" not in cdata
+    assert cdata["cast_by_key"] == {"5": ["Jane"]}
+    assert "cast" not in cdata["titles"][0]
+
+    lazy = await http_client.get("/api/libraries/lib1/actor-photos")
+    assert lazy.status_code == 200
+    assert lazy.json()["actor_photos"]["Jane"] == path
+
+
+async def test_gzip_middleware_compresses_large_json_without_touching_small_or_range(http_client):
+    for i in range(40):
+        await db.insert_segment(f"guid-gz-{i}", f"Movie Title Number {i}", start_ms=i * 1000, end_ms=i * 1000 + 500)
+    resp = await http_client.get("/api/segments?limit=40&offset=0", headers={"Accept-Encoding": "gzip"})
+    assert resp.status_code == 200
+    assert resp.headers.get("content-encoding") == "gzip"
+    assert len(resp.json()["segments"]) == 40
+
 
 async def test_get_titles_in_library_counts_false_positives_separately(http_client):
     await db.upsert_scan_job(
@@ -232,7 +253,7 @@ def fake_render(tmp_path, monkeypatch):
     monkeypatch.setattr(seg_routes, "PREVIEWS_DIR", tmp_path / "previews")
     state = SimpleNamespace(calls=[], ok=True)
 
-    async def render(path, start_ms, duration_ms, out_path):
+    async def render(path, start_ms, duration_ms, out_path, **_kwargs):
         state.calls.append((path, start_ms, duration_ms))
         await asyncio.sleep(0.05)  # long enough for concurrent requests to overlap
         if state.ok:
@@ -294,7 +315,7 @@ async def test_preview_renders_are_capped_so_a_burst_of_clicks_does_not_thrash(h
     monkeypatch.setattr(seg_routes, "PREVIEWS_DIR", tmp_path / "previews")
     running = peak = 0
 
-    async def render(path, start_ms, duration_ms, out_path):
+    async def render(path, start_ms, duration_ms, out_path, **_kwargs):
         nonlocal running, peak
         running += 1
         peak = max(peak, running)

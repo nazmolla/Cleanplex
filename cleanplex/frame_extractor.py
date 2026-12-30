@@ -51,13 +51,84 @@ def check_ffmpeg() -> bool:
 # Upper bound on one preview render; a 10-minute 4K clip in software still fits.
 CLIP_TIMEOUT_S = 300
 
+# Cached source stream codec info keyed by (file_path, mtime) so preview clips from the
+# same movie decide between instant remux vs. transcode in 0 ms.
+_STREAM_CODEC_CACHE: dict[tuple[str, int], tuple[str, str, str, int]] = {}
+_STREAM_CODEC_CACHE_MAX = 1000
+
+
+async def _probe_stream_codecs(file_path: str) -> tuple[str, str, str, int] | None:
+    """Return (video_codec, pix_fmt, audio_codec, audio_channels) for *file_path*, cached by mtime."""
+    try:
+        mtime = int(os.stat(file_path).st_mtime)
+    except OSError:
+        return None
+    cache_key = (file_path, mtime)
+    if cache_key in _STREAM_CODEC_CACHE:
+        return _STREAM_CODEC_CACHE[cache_key]
+    cmd = [
+        _FFPROBE_BIN, "-v", "error",
+        "-show_entries", "stream=codec_type,codec_name,pix_fmt,channels",
+        "-of", "json", file_path,
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+        if proc.returncode != 0 or not stdout:
+            return None
+        info = json.loads(stdout.decode(errors="replace"))
+    except Exception:
+        return None
+    vcodec = pix_fmt = acodec = ""
+    achannels = 0
+    for st in info.get("streams", []):
+        ctype = st.get("codec_type")
+        if ctype == "video" and not vcodec:
+            vcodec = (st.get("codec_name") or "").lower()
+            pix_fmt = (st.get("pix_fmt") or "").lower()
+        elif ctype == "audio" and not acodec:
+            acodec = (st.get("codec_name") or "").lower()
+            achannels = int(st.get("channels") or 0)
+    res = (vcodec, pix_fmt, acodec, achannels)
+    if len(_STREAM_CODEC_CACHE) >= _STREAM_CODEC_CACHE_MAX:
+        _STREAM_CODEC_CACHE.clear()
+    _STREAM_CODEC_CACHE[cache_key] = res
+    return res
+
+
+def _copy_clip_cmd(
+    file_path: str, start_ms: int, duration_ms: int, out_path: str,
+    vcodec: str, acodec: str, achannels: int,
+) -> list[str]:
+    """Fast stream-copy MP4 remux (0.1-0.4s): copies video untouched, copies AAC stereo or fast-encodes AAC."""
+    audio_args = (
+        ["-c:a", "copy"]
+        if acodec == "aac" and 0 < achannels <= 2
+        else ["-c:a", "aac", "-ac", "2", "-b:a", "128k"]
+    )
+    tag_args = ["-tag:v", "hvc1"] if vcodec == "hevc" else []
+    return [
+        _FFMPEG_BIN, "-loglevel", "error", "-y",
+        "-ss", f"{max(start_ms, 0) / 1000.0:.3f}",
+        "-i", file_path,
+        "-t", f"{duration_ms / 1000.0:.3f}",
+        "-map", "0:v:0", "-map", "0:a:0?",
+        "-c:v", "copy", *tag_args,
+        *audio_args,
+        "-avoid_negative_ts", "make_zero",
+        "-movflags", "+faststart",
+        "-f", "mp4", out_path,
+    ]
+
 
 def _clip_cmd(file_path: str, start_ms: int, duration_ms: int, out_path: str, hardware: bool) -> list[str]:
-    """ffmpeg arguments for one preview clip: H.264/AAC MP4, at most 720p."""
+    """ffmpeg arguments for one preview clip fallback transcode: H.264/AAC MP4, at most 540p."""
     decode = ["-hwaccel", "videotoolbox"] if hardware else []
-    # VideoToolbox is rate-controlled by bitrate; 3 Mbit/s is ample for 720p.
-    encode = (["-c:v", "h264_videotoolbox", "-b:v", "3M"] if hardware
-              else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"])
+    # VideoToolbox is rate-controlled by bitrate; 2 Mbit/s is crisp for 540p and ~2x faster than 720p.
+    encode = (["-c:v", "h264_videotoolbox", "-b:v", "2M", "-allow_sw", "1"] if hardware
+              else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "24"])
     return [
         _FFMPEG_BIN, "-loglevel", "error", "-y",
         *decode,
@@ -65,7 +136,7 @@ def _clip_cmd(file_path: str, start_ms: int, duration_ms: int, out_path: str, ha
         "-i", file_path,
         "-t", f"{duration_ms / 1000.0:.3f}",
         "-map", "0:v:0", "-map", "0:a:0?",
-        "-vf", "scale=-2:'min(720,ih)'",
+        "-vf", "scale=-2:'min(540,ih)'",
         *encode, "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-ac", "2", "-b:a", "128k",
         # moov atom first, so a browser can start playing and seek by byte range.
@@ -74,19 +145,38 @@ def _clip_cmd(file_path: str, start_ms: int, duration_ms: int, out_path: str, ha
     ]
 
 
-async def render_clip(file_path: str, start_ms: int, duration_ms: int, out_path: Path) -> bool:
+async def render_clip(
+    file_path: str, start_ms: int, duration_ms: int, out_path: Path, allow_hevc_copy: bool = False,
+) -> bool:
     """Write a browser-playable MP4 of one window of *file_path* to *out_path*.
 
-    The source is transcoded rather than remuxed: containers (mkv) and codecs
-    (HEVC, AC3, DTS) vary per file and browsers support only some of them, while
-    H.264/AAC in MP4 plays everywhere. On macOS the VideoToolbox hardware decoder
-    and encoder are tried first (about 3x faster on 4K HEVC), then libx264.
+    Tries an instant stream-copy remux first when the source video is browser-playable
+    (8-bit H.264 for all browsers, or HEVC with hvc1 tag when *allow_hevc_copy* is True
+    for Safari/iOS/macOS Chrome), cutting render time from 5-30s down to ~0.1-0.4s.
+    Falls back to fast VideoToolbox hardware transcoding (on macOS) and then libx264.
     Written to a temporary name and renamed, so a half-written clip is never served.
     """
     tmp = out_path.with_name(out_path.name + ".part")
-    attempts = [True, False] if sys.platform == "darwin" else [False]
-    for hardware in attempts:
-        cmd = _clip_cmd(file_path, start_ms, duration_ms, str(tmp), hardware)
+    cmds: list[tuple[str, list[str]]] = []
+
+    codecs = await _probe_stream_codecs(file_path)
+    if codecs:
+        vcodec, pix_fmt, acodec, achannels = codecs
+        h264_ok = vcodec == "h264" and pix_fmt in ("yuv420p", "yuvj420p", "")
+        hevc_ok = allow_hevc_copy and vcodec == "hevc"
+        if h264_ok or hevc_ok:
+            cmds.append((
+                f"copy-{vcodec}",
+                _copy_clip_cmd(file_path, start_ms, duration_ms, str(tmp), vcodec, acodec, achannels),
+            ))
+
+    for hardware in ([True, False] if sys.platform == "darwin" else [False]):
+        cmds.append((
+            "videotoolbox" if hardware else "libx264",
+            _clip_cmd(file_path, start_ms, duration_ms, str(tmp), hardware),
+        ))
+
+    for label, cmd in cmds:
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
         )
@@ -94,7 +184,7 @@ async def render_clip(file_path: str, start_ms: int, duration_ms: int, out_path:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=CLIP_TIMEOUT_S)
         except asyncio.TimeoutError:
             await reap_process(proc)
-            logger.warning("Preview render timed out for %s", file_path)
+            logger.warning("Preview render (%s) timed out for %s", label, file_path)
             tmp.unlink(missing_ok=True)
             return False
         if proc.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
@@ -102,7 +192,7 @@ async def render_clip(file_path: str, start_ms: int, duration_ms: int, out_path:
             return True
         logger.info(
             "Preview render (%s) failed for %s: %s",
-            "videotoolbox" if hardware else "libx264", file_path,
+            label, file_path,
             stderr.decode(errors="replace")[:200],
         )
         tmp.unlink(missing_ok=True)

@@ -515,11 +515,18 @@ class PlexClient:
 
     # ── Library ───────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _clear_sections_cache(srv: PlexServer) -> None:
+        """Drop python-plexapi's cached section list so added/removed Plex libraries show up immediately."""
+        lib = getattr(srv, "__dict__", {}).get("library")
+        if lib is not None and hasattr(lib, "__dict__"):
+            lib.__dict__.pop("_loadSections", None)
+
     async def get_library_sections(self) -> list[LibrarySection]:
         try:
             srv = await asyncio.to_thread(self._get_server)
-            # plexapi keeps the list it read first, so a library added in Plex later would never show up.
-            await asyncio.to_thread(srv.library.reload)
+            # plexapi caches the section list on the Library instance; drop it so added/removed libraries appear immediately.
+            self._clear_sections_cache(srv)
             sections = await asyncio.to_thread(srv.library.sections)
             return [
                 LibrarySection(
@@ -537,6 +544,7 @@ class PlexClient:
     async def get_library_items(self, section_id: str) -> list[MediaItem]:
         try:
             srv = await asyncio.to_thread(self._get_server)
+            self._clear_sections_cache(srv)
             section = await asyncio.to_thread(srv.library.sectionByID, int(section_id))
         except Exception as exc:
             logger.warning("Failed to fetch library section %s: %s", section_id, exc)

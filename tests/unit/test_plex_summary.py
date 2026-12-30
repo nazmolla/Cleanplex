@@ -49,9 +49,7 @@ async def test_a_scanned_title_is_described_by_what_was_found():
     assert await _lines() == [
         "Cleanplex scan: 2 segments found (scanned 2026-10-29 10:00)",
         "Flagged time: 1m 30s, 2% of the runtime (1h 28m)",
-        "Found: exposed female breast ×2, exposed male genitalia ×1",
-        "Severity: 2 high",
-        "From: NudeNet 1, SigLIP 1",
+        "Severity: 1 high, 1 medium",
     ]
 
 
@@ -93,7 +91,7 @@ async def test_corrections_are_reported_and_the_new_label_is_the_one_shown():
 
     lines = await _lines()
 
-    assert "Found: exposed female breast ×1" in lines
+    assert "Severity: 1 high" in lines
     assert lines[-1] == "Reviewed: 1 label corrected"
 
 
@@ -184,7 +182,7 @@ async def test_deleting_dismissing_and_relabelling_a_mark_updates_plex(http_clie
         loop.cancel()
     assert "2 segments found" in seen[0]
     assert "1 segment found" in seen[1] and "1 marked as false positive" in seen[1]
-    assert "exposed female breast" in seen[2] and "1 label corrected" in seen[2]
+    assert "Severity: 1 high" in seen[2] and "1 label corrected" in seen[2]
 
 
 async def test_reconcile_writes_only_titles_whose_note_is_missing_or_old():

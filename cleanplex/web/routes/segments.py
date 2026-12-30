@@ -22,7 +22,23 @@ from ... import hayaa_sync
 from ... import hover_previews
 from ... import scanner as scan_mod
 from ... import segment_files
-from ...importers._common import DETECTOR_LABELS
+from . import thumbnails as thumbnails_route
+from ...importers._common import DETECTOR_LABELS, GEN4_LABELS
+
+_GEN4_LABEL_SET = frozenset(GEN4_LABELS)
+
+
+def _filter_display_labels(seg: dict, enabled_labels: set[str]) -> str:
+    """Apply legacy NudeNet scan_labels filtering only to legacy segments; keep Gen 4 labels intact."""
+    labels = seg.get("labels", "") or ""
+    if not labels or not enabled_labels:
+        return labels
+    if (seg.get("detector") or "").startswith("gen4"):
+        return labels
+    tokens = [l.strip() for l in labels.split(",") if l.strip()]
+    if any(t in _GEN4_LABEL_SET for t in tokens):
+        return ",".join(tokens)
+    return ",".join(t for t in tokens if t in enabled_labels)
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/api", tags=["segments"])
@@ -238,17 +254,39 @@ async def sync_library(library_id: str):
         return {"ok": False, "error": str(e)}
 
 
-@router.get("/libraries/{library_id}/titles")
-async def get_titles_in_library(library_id: str):
-    """Return all titles for a given library with per-version status and Plex poster URLs."""
-    jobs = await db.get_scan_jobs_by_library(library_id)
-    versions_by_guid = await db.get_title_versions_for_library(library_id)
-    seg_counts = await db.get_segment_counts_for_library(library_id)
-    fp_counts = await db.get_false_positive_counts_for_library(library_id)
-    ver_seg_counts = await db.get_segment_counts_by_version_for_library(library_id)
-    ver_fp_counts = await db.get_false_positive_counts_by_version_for_library(library_id)
-    cast = await db.get_cast_for_library(library_id)
+@router.get("/libraries/{library_id}/actor-photos")
+async def get_library_actor_photos(library_id: str):
+    """Return {actor: plex_image_path} for a library, loaded lazily when the Actor filter opens."""
     photos = await db.get_actor_photos_for_library(library_id)
+    actor_photos = {
+        a: "/photo/:/transcode?width=96&height=96&minSize=1&upscale=1&url=" + quote(t, safe="")
+        for a, t in photos.items()
+    }
+    return Response(
+        content=json.dumps({"actor_photos": actor_photos}),
+        media_type="application/json",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@router.get("/libraries/{library_id}/titles")
+async def get_titles_in_library(library_id: str, compact: bool = False):
+    """Return all titles for a given library with per-version status and Plex poster URLs.
+
+    When *compact=True* (used by Browse):
+    - Omits actor_photos (loaded lazily via /actor-photos when the Filter panel opens).
+    - Sends deduplicated *cast_by_key* instead of repeating each show's cast on every episode.
+    - Omits redundant *versions* arrays for single-version titles (only multi-version titles need them).
+    """
+    bundle = await db.get_library_titles_bundle(library_id, include_photos=not compact)
+    jobs = bundle["jobs"]
+    versions_by_guid = bundle["versions_by_guid"]
+    seg_counts = bundle["seg_counts"]
+    fp_counts = bundle["fp_counts"]
+    ver_seg_counts = bundle["ver_seg_counts"]
+    ver_fp_counts = bundle["ver_fp_counts"]
+    cast_by_key = bundle["cast_by_key"]
+    photos = bundle["photos"]
 
     try:
         client = plex_mod.get_client()
@@ -296,24 +334,34 @@ async def get_titles_in_library(library_id: str):
             else:
                 poster_url = thumb_url
 
-        versions_payload = [
-            {
-                "id": v["id"],
-                "plex_media_id": v.get("plex_media_id") or "",
-                "resolution": v.get("resolution") or "",
-                "file_path": v.get("file_path") or "",
-                "status": v.get("status") or "pending",
-                "progress": float(v.get("progress") or 0.0),
-                "finished_at": v.get("finished_at"),
-                "error_msg": (v.get("error_msg") or "") if v.get("status") == "failed" else "",
-                "duration_ms": int(v.get("duration_ms") or 0),
-                "segment_count": ver_seg_counts.get(v["id"], 0),
-                "false_positive_count": ver_fp_counts.get(v["id"], 0),
-            }
-            for v in versions_by_guid.get(job["plex_guid"], [])
-        ]
+        raw_versions = versions_by_guid.get(job["plex_guid"], [])
+        versions_payload = (
+            [
+                {
+                    "id": v["id"],
+                    "plex_media_id": v.get("plex_media_id") or "",
+                    "resolution": v.get("resolution") or "",
+                    "file_path": v.get("file_path") or "",
+                    "status": v.get("status") or "pending",
+                    "progress": float(v.get("progress") or 0.0),
+                    "finished_at": v.get("finished_at"),
+                    "error_msg": (v.get("error_msg") or "") if v.get("status") == "failed" else "",
+                    "duration_ms": int(v.get("duration_ms") or 0),
+                    "segment_count": ver_seg_counts.get(v["id"], 0),
+                    "false_positive_count": ver_fp_counts.get(v["id"], 0),
+                }
+                for v in raw_versions
+            ]
+            if (not compact or len(raw_versions) > 1)
+            else []
+        )
 
-        result.append({
+        cast_key = (
+            show_rating_key
+            if job.get("media_type") == "episode" and show_rating_key
+            else (job.get("rating_key") or "")
+        )
+        entry = {
             "plex_guid": job["plex_guid"],
             "rating_key": job.get("rating_key", ""),
             "title": job["title"],
@@ -333,10 +381,17 @@ async def get_titles_in_library(library_id: str):
             "content_rating": job.get("content_rating", ""),
             "media_type": job.get("media_type", "movie"),
             "year": job.get("year"),
-            "cast": cast.get(job["plex_guid"], []),
             "ignored": bool(job.get("ignored", 0)),
-            "versions": versions_payload,
-        })
+        }
+        if versions_payload or not compact:
+            entry["versions"] = versions_payload
+        if not compact:
+            entry["cast"] = cast_by_key.get(cast_key, [])
+        result.append(entry)
+
+    if compact:
+        return {"titles": result, "cast_by_key": cast_by_key}
+
     # Actor photos for the actor filter (#227), as /api/plex-image paths: Plex's photo transcoder
     # fetches and shrinks the remote image, and the image proxy caches it and keeps the token server-side.
     actor_photos = {a: "/photo/:/transcode?width=96&height=96&minSize=1&upscale=1&url=" + quote(t, safe="")
@@ -448,10 +503,8 @@ async def get_segments_batch(data: dict):
     enabled_labels = set(scan_labels_raw) if isinstance(scan_labels_raw, list) else set()
     result = []
     for seg in segments:
-        labels = seg.get("labels", "") or ""
-        if enabled_labels and labels:
-            filtered = [l.strip() for l in labels.split(",") if l.strip() in enabled_labels]
-            labels = ",".join(filtered)
+        labels = _filter_display_labels(seg, enabled_labels)
+        thumbnails_route.prime_thumbnail_cache(seg["id"], seg.get("thumbnail_path"))
         result.append({
             "id": seg["id"],
             "plex_guid": seg["plex_guid"],
@@ -516,10 +569,8 @@ async def get_segments_for_title(plex_guid: str, version_id: int | None = None):
     enabled_labels = set(scan_labels_raw) if isinstance(scan_labels_raw, list) else set()
     result = []
     for seg in segments:
-        labels = seg.get("labels", "") or ""
-        if enabled_labels and labels:
-            filtered = [l.strip() for l in labels.split(",") if l.strip() in enabled_labels]
-            labels = ",".join(filtered)
+        labels = _filter_display_labels(seg, enabled_labels)
+        thumbnails_route.prime_thumbnail_cache(seg["id"], seg.get("thumbnail_path"))
         result.append({
             "id": seg["id"],
             "plex_guid": seg["plex_guid"],
@@ -619,13 +670,13 @@ PREVIEW_MAX_MS = 10 * 60 * 1000
 # Rendered clips are cached so replays, seeks and Safari's range requests are
 # served from disk. Bounded by count; the oldest clips are deleted first.
 PREVIEWS_DIR: Path = Path.home() / ".cleanplex" / "previews"
-PREVIEW_CACHE_FILES = 50
+PREVIEW_CACHE_FILES = 150
 # One render per clip at a time: Safari opens several requests for one <video>.
 # Entries are removed once nobody is waiting, so the dict does not grow.
 _preview_locks: dict[str, asyncio.Lock] = {}
-# At most this many clips render at once. Each is a full ffmpeg transcode, so a burst of
-# clicks otherwise runs them all side by side, each several times slower (#189).
-PREVIEW_MAX_RENDERS = 2
+# At most this many clips render at once. Stream-copy clips take <0.4s and minimal CPU;
+# transcode fallbacks are still bounded so bursts don't saturate the host (#189).
+PREVIEW_MAX_RENDERS = 3
 _render_slots: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
 
 
@@ -690,13 +741,21 @@ def _prune_preview_cache(keep: Path) -> None:
             old.unlink(missing_ok=True)
 
 
+def _browser_supports_hevc(user_agent: str) -> bool:
+    """True for Safari (macOS/iOS/iPadOS) and Chromium on Apple Silicon / Edge, where hvc1 MP4 plays natively."""
+    ua = (user_agent or "").lower()
+    if "firefox" in ua:
+        return False
+    return any(tok in ua for tok in ("safari", "iphone", "ipad", "macintosh", "edg/"))
+
+
 @router.get("/segments/{segment_id}/preview")
-async def preview_segment(segment_id: int):
+async def preview_segment(segment_id: int, request: Request):
     """Serve a browser-playable MP4 clip of the segment plus PREVIEW_PAD_MS either side.
 
     The clip timeline starts at 0, i.e. at segment start minus the padding. It is
-    rendered once and served as a file, so byte-range requests work (Safari will
-    not play a video without them).
+    rendered once (instant stream-copy when source codec is browser-playable, else fast
+    hardware transcode) and served as a file, so byte-range requests work on Safari.
     """
     seg, file_path, part_files = await _segment_source(segment_id)
     # Segment times run across all parts of a multi-part title (#188): cut from the right part.
@@ -705,9 +764,11 @@ async def preview_segment(segment_id: int):
     )
     start_ms = max(seg_start_ms - PREVIEW_PAD_MS, 0)
     duration_ms = min(seg_start_ms + seg_duration_ms + PREVIEW_PAD_MS - start_ms, PREVIEW_MAX_MS)
-    # The source's mtime is in the key so a replaced file is never served stale.
+    allow_hevc = _browser_supports_hevc(request.headers.get("user-agent", ""))
+    # The source's mtime and codec profile are in the key so a replaced file or incompatible codec is never served stale.
     mtime = int(os.stat(file_path).st_mtime)
-    key = f"{segment_id}_{start_ms}_{duration_ms}_{mtime}"
+    codec_tag = "hevc" if allow_hevc else "avc"
+    key = f"{segment_id}_{start_ms}_{duration_ms}_{mtime}_{codec_tag}"
     clip = PREVIEWS_DIR / f"{key}.mp4"
 
     if not clip.is_file():
@@ -717,7 +778,9 @@ async def preview_segment(segment_id: int):
                 if not clip.is_file():
                     PREVIEWS_DIR.mkdir(parents=True, exist_ok=True)
                     async with _render_semaphore():
-                        rendered = await frame_extractor.render_clip(file_path, start_ms, duration_ms, clip)
+                        rendered = await frame_extractor.render_clip(
+                            file_path, start_ms, duration_ms, clip, allow_hevc_copy=allow_hevc,
+                        )
                     if not rendered:
                         raise HTTPException(status_code=502, detail="Could not render a preview of this segment")
                     _prune_preview_cache(keep=clip)

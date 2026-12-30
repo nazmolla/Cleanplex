@@ -78,6 +78,7 @@ def _segment_payload(seg: dict) -> dict:
         "end_ms": seg["end_ms"],
         "confidence": seg["confidence"],
         "labels": seg.get("labels") or "",
+        "severity": seg.get("severity") or "high",
         "source": seg.get("source") or "scanner",
         "detector": seg.get("detector") or "",
         "thumbnail_ms": seg.get("thumbnail_ms"),

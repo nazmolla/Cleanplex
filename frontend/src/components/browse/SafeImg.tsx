@@ -14,5 +14,5 @@ export default function SafeImg({ src, alt = '', className = '', fit = 'cover', 
   if (!src || failedSrc === src) {
     return <div className={`${className} flex items-center justify-center bg-hayaa-border/50 text-faint`} aria-hidden="true"><ImageOff size={iconSize} /></div>
   }
-  return <img src={src} alt={alt} loading="lazy" onError={() => setFailedSrc(src)} className={`${className} ${fit === 'contain' ? 'object-contain' : 'object-cover'}`} />
+  return <img src={src} alt={alt} loading="lazy" decoding="async" onError={() => setFailedSrc(src)} className={`${className} ${fit === 'contain' ? 'object-contain' : 'object-cover'}`} />
 }

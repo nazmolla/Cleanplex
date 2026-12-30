@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useRef } from 'react'
+import { useEffect, useState, useCallback, useRef, useMemo } from 'react'
 import { parseDbTimestamp } from '../utils/dbTime'
 import { useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
@@ -6,10 +6,12 @@ import { useLiveRefresh } from '../api/events'
 import SegmentOriginBadge from '../components/SegmentOriginBadge'
 import FalsePositiveButton, { FalsePositiveTag } from '../components/FalsePositiveButton'
 import RelabelButton from '../components/RelabelButton'
+import { LabelChips, SeverityBadge } from '../components/LabelChip'
+import LabelTreeFilter from '../components/LabelTreeFilter'
 import ThumbnailTime from '../components/ThumbnailTime'
 import SkipAnalytics from '../components/SkipAnalytics'
 import DetectionAccuracy from '../components/DetectionAccuracy'
-import { X, AlertTriangle, Trash2, Play, SkipForward, ChevronLeft, ChevronRight, LayoutGrid, List } from 'lucide-react'
+import { X, AlertTriangle, Trash2, Play, SkipForward, ChevronLeft, ChevronRight, LayoutGrid, List, Search } from 'lucide-react'
 import HoverPreview from '../components/HoverPreview'
 import SegmentPlayer from '../components/SegmentPlayer'
 import Modal from '../components/Modal'
@@ -18,7 +20,18 @@ import CollapsibleSection from '../components/CollapsibleSection'
 import SegmentCard from '../components/browse/SegmentCard'
 import type { Segment as CardSegment } from '../components/browse/model'
 import { useT, type TranslationKey } from '../i18n'
-import { shortLabel } from '../utils/labels'
+import { prettyLabel, shortLabel } from '../utils/labels'
+import {
+  ALL_TIERS,
+  isGen4Label,
+  TIER_LABEL_KEY,
+  tierChipClass,
+  tierFillClass,
+  tierOfLabel,
+  useDetectorLabels,
+  type SeverityTier,
+} from '../utils/labelMeta'
+import { buildLabelTree, summarizeSelectedLabels, type ResolvedTreeNode } from '../utils/labelTree'
 
 interface LabelCount {
   label: string
@@ -38,6 +51,7 @@ interface Segment {
   end_ms: number
   confidence: number
   labels: string
+  severity?: string
   has_thumbnail: boolean
   thumbnail_url: string
   /** Film time the thumbnail frame was taken at; null for segments scanned before it was recorded. */
@@ -81,7 +95,7 @@ function msToTimecode(ms: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
 }
 
-// Pure-CSS horizontal bar chart
+// Pure-CSS horizontal bar chart (stacks label+count over full-width bar on narrow mobile screens)
 function BarChart({
   data,
   maxVal,
@@ -89,7 +103,7 @@ function BarChart({
   onBarClick,
   colorClass = 'bg-hayaa-gold',
 }: {
-  data: { key: string; count: number; label?: string }[]
+  data: { key: string; count: number; label?: string; tooltip?: string; barClass?: string }[]
   maxVal: number
   selectedBar?: string | null
   onBarClick?: (key: string) => void
@@ -99,12 +113,11 @@ function BarChart({
   if (!data.length) return <p className="text-muted text-sm">{t('analytics_no_data')}</p>
 
   return (
-    <div className="space-y-2">
-      {data.map(({ key, count, label }) => {
+    <div className="space-y-1.5">
+      {data.map(({ key, count, label, tooltip, barClass }) => {
         const pct = maxVal > 0 ? (count / maxVal) * 100 : 0
         const isSelected = selectedBar === key
         const displayLabel = label ?? shortLabel(key, t)
-        // A clickable row is a real button so it can be reached and pressed from the keyboard.
         const Row = onBarClick ? 'button' : 'div'
         return (
           <Row
@@ -115,26 +128,160 @@ function BarChart({
               'aria-label': t('analytics_bar_aria', { label: displayLabel, count }),
               onClick: () => onBarClick(key),
             } : {})}
-            className={`w-full text-start flex items-center gap-3 rounded-lg px-3 py-1.5 transition-colors ${
+            className={`w-full text-start flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-3 rounded-lg px-2.5 sm:px-3 py-1.5 transition-colors ${
               onBarClick ? 'hover:bg-white/5' : ''
             } ${isSelected ? 'bg-hayaa-gold/10 ring-1 ring-hayaa-gold/30' : ''}`}
           >
-            {/* The label column gives way on a narrow screen so the bar keeps some width. */}
-            <div className="w-24 sm:w-44 flex-shrink-0 text-xs text-gray-300 truncate" title={label ?? key}>
-              {displayLabel}
+            <div className="flex items-center justify-between gap-2 sm:w-52 sm:flex-shrink-0">
+              <span className="text-xs text-gray-200 sm:text-gray-300 truncate" title={tooltip ?? label ?? key}>
+                {displayLabel}
+              </span>
+              <span className="sm:hidden text-xs text-gray-400 tabular-nums flex-shrink-0">{count}</span>
             </div>
-            <div className="flex-1 h-2.5 bg-hayaa-border rounded-full overflow-hidden">
+            <div className="w-full sm:flex-1 h-2 sm:h-2.5 bg-hayaa-border rounded-full overflow-hidden">
               <div
-                className={`h-full ${colorClass} rounded-full transition-all duration-300`}
+                className={`h-full ${barClass ?? colorClass} rounded-full transition-all duration-300`}
                 style={{ width: `${pct}%` }}
               />
             </div>
-            <div className="w-10 text-end text-xs text-gray-400 flex-shrink-0 tabular-nums">{count}</div>
+            <div className="hidden sm:block w-12 text-end text-xs text-gray-400 flex-shrink-0 tabular-nums">{count}</div>
           </Row>
         )
       })}
     </div>
   )
+}
+
+// Expandable hierarchical horizontal bar chart for Analytics (top groups -> sub-groups -> individual labels)
+function TreeBarChart({
+  roots,
+  countMap,
+  selectedSet,
+  drillLabel,
+  severities,
+  onToggleGroup,
+  onLeafClick,
+}: {
+  roots: ResolvedTreeNode[]
+  countMap: Record<string, number>
+  selectedSet: ReadonlySet<string>
+  drillLabel: string | null
+  severities?: Record<string, string>
+  onToggleGroup: (labels: string[]) => void
+  onLeafClick: (label: string) => void
+}) {
+  const { t } = useT()
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
+  if (!roots.length) return <p className="text-muted text-sm">{t('analytics_no_data')}</p>
+
+  const sumOf = (labels: readonly string[]) => labels.reduce((acc, l) => acc + (countMap[l] ?? 0), 0)
+  const rootMax = Math.max(1, ...roots.map(r => sumOf(r.allLabels)))
+
+  const toggleOpen = (id: string) => {
+    setExpanded(prev => {
+      const next = new Set(prev)
+      next.has(id) ? next.delete(id) : next.add(id)
+      return next
+    })
+  }
+
+  const renderBranch = (node: ResolvedTreeNode, depth: number, siblingMax: number) => {
+    const total = sumOf(node.allLabels)
+    const pct = siblingMax > 0 ? (total / siblingMax) * 100 : 0
+    const isOpen = expanded.has(node.id)
+    const allSel = node.allLabels.length > 0 && node.allLabels.every(l => selectedSet.has(l))
+    const someSel = !allSel && node.allLabels.some(l => selectedSet.has(l))
+    const name = t(node.nameKey)
+    const childMax = Math.max(
+      1,
+      ...node.children.map(c => sumOf(c.allLabels)),
+      ...node.directLabels.map(l => countMap[l] ?? 0),
+    )
+
+    return (
+      <div key={node.id} className={depth === 0 ? 'rounded-lg border border-hayaa-border/60 bg-hayaa-dark/30 overflow-hidden' : ''}>
+        <div
+          className={`flex items-center gap-1 px-2 py-1.5 transition-colors ${
+            depth === 1 ? 'ps-6' : ''
+          } ${allSel ? 'bg-hayaa-gold/10 ring-1 ring-inset ring-hayaa-gold/30' : someSel ? 'bg-hayaa-gold/5' : 'hover:bg-white/5'}`}
+        >
+          <button
+            type="button"
+            onClick={() => toggleOpen(node.id)}
+            aria-expanded={isOpen}
+            aria-label={isOpen ? t('tree_collapse_aria', { name }) : t('tree_expand_aria', { name })}
+            className="p-1 text-gray-400 hover:text-gray-200 rounded flex-shrink-0"
+          >
+            <ChevronRight size={14} className={`transition-transform ${isOpen ? 'rotate-90' : 'rtl:-scale-x-100'}`} />
+          </button>
+          <button
+            type="button"
+            onClick={() => onToggleGroup(node.allLabels)}
+            aria-pressed={allSel}
+            className="flex-1 min-w-0 text-start flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-3 pe-1"
+          >
+            <div className="flex items-center justify-between gap-2 sm:w-48 sm:flex-shrink-0">
+              <span className={`text-xs truncate ${depth === 0 ? 'font-semibold text-gray-100' : 'font-medium text-gray-200'}`}>
+                {name}
+              </span>
+              <span className="sm:hidden text-xs text-gray-400 tabular-nums flex-shrink-0">{total}</span>
+            </div>
+            <div className="w-full sm:flex-1 h-2 sm:h-2.5 bg-hayaa-border rounded-full overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${depth === 0 ? 'bg-hayaa-gold' : 'bg-hayaa-gold/75'}`}
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+            <div className="hidden sm:block w-12 text-end text-xs text-gray-400 flex-shrink-0 tabular-nums">{total}</div>
+          </button>
+        </div>
+
+        {isOpen && (
+          <div className={`space-y-1 pb-1.5 ${depth === 0 ? 'border-t border-hayaa-border/50 pt-1' : 'pt-0.5'}`}>
+            {[...node.children]
+              .sort((a, b) => sumOf(b.allLabels) - sumOf(a.allLabels))
+              .map(child => renderBranch(child, depth + 1, childMax))}
+            {[...node.directLabels]
+              .sort((a, b) => (countMap[b] ?? 0) - (countMap[a] ?? 0))
+              .map(lbl => {
+                const c = countMap[lbl] ?? 0
+                const lpct = childMax > 0 ? (c / childMax) * 100 : 0
+                const isSel = selectedSet.has(lbl) || drillLabel === lbl
+                const tier = tierOfLabel(lbl, severities)
+                const disp = shortLabel(lbl, t)
+                return (
+                  <button
+                    key={lbl}
+                    type="button"
+                    onClick={() => onLeafClick(lbl)}
+                    aria-pressed={isSel}
+                    aria-label={t('analytics_bar_aria', { label: disp, count: c })}
+                    className={`w-full text-start flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-3 pe-3 py-1 rounded transition-colors ${
+                      depth === 0 ? 'ps-8' : 'ps-11'
+                    } ${isSel ? 'bg-hayaa-gold/10' : 'hover:bg-white/5'}`}
+                  >
+                    <div className="flex items-center justify-between gap-2 sm:w-44 sm:flex-shrink-0">
+                      <span className="text-xs text-gray-300 truncate" title={prettyLabel(lbl, t)}>{disp}</span>
+                      <span className="sm:hidden text-xs text-gray-400 tabular-nums flex-shrink-0">{c}</span>
+                    </div>
+                    <div className="w-full sm:flex-1 h-2 bg-hayaa-border rounded-full overflow-hidden">
+                      <div
+                        className={`h-full ${tierFillClass(tier)} rounded-full transition-all duration-300`}
+                        style={{ width: `${lpct}%` }}
+                      />
+                    </div>
+                    <div className="hidden sm:block w-12 text-end text-xs text-gray-400 flex-shrink-0 tabular-nums">{c}</div>
+                  </button>
+                )
+              })}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  const orderedRoots = [...roots].sort((a, b) => sumOf(b.allLabels) - sumOf(a.allLabels))
+  return <div className="space-y-1.5">{orderedRoots.map(r => renderBranch(r, 0, rootMax))}</div>
 }
 
 type SortKey = 'score' | 'added' | 'marked'
@@ -228,12 +375,18 @@ function Pager({ page, totalPages, onPage, compact = false }: {
 
 export default function Analytics() {
   const { t, formatDate } = useT()
+  const { severities: liveSeverities, gen4Set } = useDetectorLabels()
   const [params, setParams] = useSearchParams()
   const tab: TabId = TABS.some(t => t.id === params.get('tab')) ? (params.get('tab') as TabId) : 'detections'
   const selectTab = (id: TabId) => setParams(id === 'detections' ? {} : { tab: id }, { replace: true })
 
   const [labelCounts, setLabelCounts] = useState<LabelCount[]>([])
   const [loadingLabels, setLoadingLabels] = useState(true)
+  const [tierFilter, setTierFilter] = useState<'all' | SeverityTier>('all')
+  const [engineFilter, setEngineFilter] = useState<'all' | 'gen4' | 'legacy'>('all')
+  const [labelSearch, setLabelSearch] = useState('')
+  const [showAllBars, setShowAllBars] = useState(false)
+  const [chartView, setChartView] = useState<'auto' | 'tree' | 'flat'>('auto')
 
   // Drill-down: rating breakdown for a selected label
   const [drillLabel, setDrillLabel] = useState<string | null>(null)
@@ -384,8 +537,8 @@ export default function Analytics() {
   // delete; the mark can be undone from Browse or the False positives tab.
   // Swap in the corrected labels without a refetch; the live refresh that follows
   // drops the row if it no longer matches the selected labels.
-  const relabelInPlace = (id: number, labels: string) => {
-    const apply = (list: Segment[]) => list.map(s => (s.id === id ? { ...s, labels } : s))
+  const relabelInPlace = (id: number, labels: string, severity?: string) => {
+    const apply = (list: Segment[]) => list.map(s => (s.id === id ? { ...s, labels, ...(severity ? { severity } : {}) } : s))
     setSegments(apply)
     setFpSegments(apply)
   }
@@ -435,7 +588,9 @@ export default function Analytics() {
   }
 
   const onCardChange = (seg: Segment, next: CardSegment) => {
-    if ((next.labels ?? '') !== (seg.labels ?? '')) relabelInPlace(seg.id, next.labels ?? '')
+    if ((next.labels ?? '') !== (seg.labels ?? '') || (next.severity && next.severity !== seg.severity)) {
+      relabelInPlace(seg.id, next.labels ?? '', next.severity)
+    }
     if (!!next.false_positive !== !!seg.false_positive) {
       // Marking drops it from the detections list; undoing drops it from the false-positives list.
       if (seg.false_positive) dropFromFalsePositives(seg)
@@ -521,6 +676,7 @@ export default function Analytics() {
                         <span className="text-xs text-muted">
                           ({t('common_seconds_short', { count: Math.round((seg.end_ms - seg.start_ms) / 1000) })})
                         </span>
+                        <SeverityBadge severity={seg.severity} />
                         {seg.false_positive && <FalsePositiveTag autoRejected={seg.auto_rejected} />}
                         {seg.content_rating && (
                           <span className="text-xs text-gray-400 bg-white/5 px-1.5 py-0.5 rounded">
@@ -534,24 +690,13 @@ export default function Analytics() {
                       </div>
                       {/* Label chips */}
                       {seg.labels && (
-                        <div className="flex flex-wrap gap-1 mt-1.5">
-                          {seg.labels.split(',').filter(l => l.trim()).map(l => {
-                            const label = l.trim()
-                            const isActive = selectedLabels.includes(label)
-                            return (
-                              <span
-                                key={label}
-                                className={`text-[10px] px-1.5 py-0.5 rounded border ${
-                                  isActive
-                                    ? 'bg-hayaa-gold/20 border-hayaa-gold/40 text-hayaa-gold'
-                                    : 'bg-red-500/10 border-red-500/20 text-red-300'
-                                }`}
-                              >
-                                {shortLabel(label, t)}
-                              </span>
-                            )
-                          })}
-                        </div>
+                        <LabelChips
+                          labels={seg.labels.split(',').map(l => l.trim()).filter(Boolean)}
+                          activeLabels={selectedLabels}
+                          maxVisible={6}
+                          size="xxs"
+                          className="mt-1.5"
+                        />
                       )}
                     </div>
                     <div className="flex items-center gap-1 mt-2">
@@ -588,9 +733,60 @@ export default function Analytics() {
                 </div>
   )
 
-  const maxLabelCount = labelCounts[0]?.count ?? 0
+  const hasGen4Labels = useMemo(() => labelCounts.some(lc => isGen4Label(lc.label, gen4Set)), [labelCounts, gen4Set])
+  const hasLegacyLabels = useMemo(() => labelCounts.some(lc => !isGen4Label(lc.label, gen4Set)), [labelCounts, gen4Set])
+  const filteredLabelCounts = useMemo(() => {
+    const q = labelSearch.trim().toLowerCase()
+    return labelCounts.filter(lc => {
+      const gen4 = isGen4Label(lc.label, gen4Set)
+      if (engineFilter === 'gen4' && !gen4) return false
+      if (engineFilter === 'legacy' && gen4) return false
+      if (tierFilter !== 'all' && tierOfLabel(lc.label, liveSeverities) !== tierFilter) return false
+      if (q) {
+        const matches =
+          shortLabel(lc.label, t).toLowerCase().includes(q)
+          || prettyLabel(lc.label, t).toLowerCase().includes(q)
+          || lc.label.toLowerCase().includes(q)
+        if (!matches) return false
+      }
+      return true
+    })
+  }, [labelCounts, gen4Set, engineFilter, tierFilter, liveSeverities, labelSearch, t])
+
+  const BAR_LIMIT = 15
+  const visibleBars = showAllBars ? filteredLabelCounts : filteredLabelCounts.slice(0, BAR_LIMIT)
+  const maxLabelCount = filteredLabelCounts[0]?.count ?? 0
   const maxRatingCount = ratingCounts[0]?.count ?? 0
   const totalPages = Math.ceil(totalSegments / PAGE_SIZE)
+
+  const countMap = useMemo(
+    () => Object.fromEntries(filteredLabelCounts.map(lc => [lc.label, lc.count])),
+    [filteredLabelCounts],
+  )
+  const filteredLabelsOnly = useMemo(() => filteredLabelCounts.map(lc => lc.label), [filteredLabelCounts])
+  const chartTreeRoots = useMemo(
+    () => buildLabelTree(filteredLabelsOnly, liveSeverities),
+    [filteredLabelsOnly, liveSeverities],
+  )
+  const selectedSet = useMemo(() => new Set(selectedLabels), [selectedLabels])
+  const summaryChips = useMemo(
+    () => summarizeSelectedLabels(selectedSet, labelCounts.map(lc => lc.label), t, liveSeverities),
+    [selectedSet, labelCounts, t, liveSeverities],
+  )
+  const useTreeChart = chartView === 'tree' || (chartView === 'auto' && labelCounts.length > 6 && !labelSearch.trim())
+
+  const toggleGroupLabels = (labels: string[]) => {
+    const allOn = labels.length > 0 && labels.every(l => selectedSet.has(l))
+    setSelectedLabels(prev => {
+      const next = new Set(prev)
+      if (allOn) {
+        for (const l of labels) next.delete(l)
+      } else {
+        for (const l of labels) next.add(l)
+      }
+      return Array.from(next)
+    })
+  }
 
   return (
     <div className="space-y-6">
@@ -621,12 +817,110 @@ export default function Analytics() {
             {loadingLabels ? (
               <p className="text-muted text-sm">{t('common_loading')}</p>
             ) : (
-              <BarChart
-                data={labelCounts.map(lc => ({ key: lc.label, count: lc.count }))}
-                maxVal={maxLabelCount}
-                selectedBar={drillLabel}
-                onBarClick={handleBarClick}
-              />
+              <div className="space-y-3">
+                {labelCounts.length > 6 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setTierFilter('all')}
+                        aria-pressed={tierFilter === 'all'}
+                        className={`text-xs px-2.5 py-1 rounded-full border transition-colors ${tierFilter === 'all' ? 'bg-hayaa-gold/25 border-hayaa-gold/60 text-hayaa-gold font-medium' : 'border-hayaa-border text-gray-400 hover:text-gray-200'}`}
+                      >
+                        {t('filter_tier_all')}
+                      </button>
+                      {ALL_TIERS.map(tier => (
+                        <button
+                          key={tier}
+                          type="button"
+                          onClick={() => setTierFilter(cur => (cur === tier ? 'all' : tier))}
+                          aria-pressed={tierFilter === tier}
+                          className={`text-xs px-2.5 py-1 rounded-full border transition-colors ${tierChipClass(tier, tierFilter === tier)}`}
+                        >
+                          {t(TIER_LABEL_KEY[tier])}
+                        </button>
+                      ))}
+                    </div>
+                    {hasGen4Labels && hasLegacyLabels && (
+                      <div className="flex p-0.5 gap-0.5 rounded-lg bg-black/25 border border-hayaa-border">
+                        {(['all', 'gen4', 'legacy'] as const).map(eng => (
+                          <button
+                            key={eng}
+                            type="button"
+                            onClick={() => setEngineFilter(eng)}
+                            aria-pressed={engineFilter === eng}
+                            className={`px-2 py-0.5 text-xs rounded-md transition-colors ${engineFilter === eng ? 'bg-hayaa-gold text-black font-semibold' : 'text-gray-400 hover:text-gray-100'}`}
+                          >
+                            {t(eng === 'all' ? 'analytics_engine_all' : eng === 'gen4' ? 'analytics_engine_gen4' : 'analytics_engine_legacy')}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex p-0.5 gap-0.5 rounded-lg bg-black/25 border border-hayaa-border">
+                      {(['tree', 'flat'] as const).map(mode => (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => setChartView(mode)}
+                          aria-pressed={useTreeChart ? mode === 'tree' : mode === 'flat'}
+                          className={`px-2 py-0.5 text-xs rounded-md transition-colors ${(useTreeChart ? mode === 'tree' : mode === 'flat') ? 'bg-hayaa-gold text-black font-semibold' : 'text-gray-400 hover:text-gray-100'}`}
+                        >
+                          {t(mode === 'tree' ? 'analytics_view_tree' : 'analytics_view_flat')}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="relative flex-1 min-w-[160px] sm:max-w-xs sm:ms-auto">
+                      <Search size={13} className="absolute start-2.5 top-1/2 -translate-y-1/2 text-muted pointer-events-none" />
+                      <input
+                        type="search"
+                        value={labelSearch}
+                        onChange={e => setLabelSearch(e.target.value)}
+                        placeholder={t('analytics_search_labels')}
+                        className="w-full ps-7 pe-2 py-1 bg-hayaa-dark border border-hayaa-border rounded-lg text-xs text-gray-200 placeholder-muted focus:border-hayaa-gold/50"
+                      />
+                    </div>
+                  </div>
+                )}
+                {useTreeChart ? (
+                  <TreeBarChart
+                    roots={chartTreeRoots}
+                    countMap={countMap}
+                    selectedSet={selectedSet}
+                    drillLabel={drillLabel}
+                    severities={liveSeverities}
+                    onToggleGroup={toggleGroupLabels}
+                    onLeafClick={handleBarClick}
+                  />
+                ) : (
+                  <>
+                    <BarChart
+                      data={visibleBars.map(lc => {
+                        const tier = tierOfLabel(lc.label, liveSeverities)
+                        return {
+                          key: lc.label,
+                          count: lc.count,
+                          tooltip: prettyLabel(lc.label, t),
+                          barClass: tierFillClass(tier),
+                        }
+                      })}
+                      maxVal={maxLabelCount}
+                      selectedBar={drillLabel}
+                      onBarClick={handleBarClick}
+                    />
+                    {filteredLabelCounts.length > BAR_LIMIT && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllBars(v => !v)}
+                        className="btn-outline text-xs"
+                      >
+                        {showAllBars
+                          ? t('analytics_show_top_labels', { count: BAR_LIMIT })
+                          : t('analytics_show_all_labels', { count: filteredLabelCounts.length })}
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
             )}
           </CollapsibleSection>
 
@@ -660,42 +954,48 @@ export default function Analytics() {
 
 
           <CollapsibleSection id="analytics.filter" title={t('analytics_sec_filter')}>
-            <div className="flex flex-wrap gap-2">
-              {labelCounts.map(lc => {
-                const active = selectedLabels.includes(lc.label)
-                return (
-                  <button
-                    key={lc.label}
-                    onClick={() => toggleLabel(lc.label)}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-colors border ${
-                      active
-                        ? 'bg-hayaa-gold/20 border-hayaa-gold/50 text-hayaa-gold'
-                        : 'bg-hayaa-darker border-hayaa-border text-gray-400 hover:text-gray-200 hover:border-gray-500'
-                    }`}
+            {summaryChips.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 mb-3">
+                {summaryChips.map(chip => (
+                  <span
+                    key={chip.key}
+                    className="inline-flex items-center gap-1 text-xs ps-2.5 pe-1.5 py-0.5 rounded-full bg-hayaa-gold/15 text-hayaa-gold border border-hayaa-gold/40"
                   >
-                    {shortLabel(lc.label, t)}
-                    <span className={`tabular-nums ${active ? 'text-hayaa-gold/70' : 'text-muted'}`}>
-                      {lc.count}
-                    </span>
-                    {active && <X size={11} />}
-                  </button>
-                )
-              })}
-            </div>
-            {selectedLabels.length > 0 && (
-              <button
-                onClick={() => setSelectedLabels([])}
-                className="mt-2 text-xs text-gray-400 hover:text-gray-300 transition-colors"
-              >
-                {t('common_clear_all')}
-              </button>
+                    {chip.text}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedLabels(prev => prev.filter(l => !chip.labels.includes(l)))
+                      }}
+                      aria-label={t('filter_remove_aria', { text: chip.text })}
+                      className="p-0.5 rounded-full hover:bg-hayaa-gold/20"
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setSelectedLabels([])}
+                  className="text-xs text-gray-400 hover:text-gray-200 px-1"
+                >
+                  {t('common_clear_all')}
+                </button>
+              </div>
             )}
+            <LabelTreeFilter
+              availableLabels={filteredLabelsOnly}
+              selected={selectedSet}
+              onChange={next => setSelectedLabels(Array.from(next))}
+              counts={countMap}
+              maxHeightClass="max-h-80"
+            />
           </CollapsibleSection>
 
           {/* ── Segment list for selected labels ─────────────────────────────── */}
           {selectedLabels.length > 0 && (
             <section>
-              <div className="flex items-center justify-between mb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                 <h2 className="text-sm font-semibold text-gray-400 uppercase tracking-wide">
                   {t('analytics_segments_heading')}
                   {!loadingSegments && (
@@ -704,7 +1004,7 @@ export default function Analytics() {
                     </span>
                   )}
                 </h2>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2">
                   <LayoutToggle value={layout} onChange={setLayout} />
                   <SortControl value={segSort} options={['score', 'added']} onChange={next => { setSegSort(next); setPage(0) }} />
                   <Pager page={page} totalPages={totalPages} onPage={setPage} compact />
@@ -780,7 +1080,13 @@ export default function Analytics() {
       {previewSeg && (
         <Modal
           title={previewSeg.title}
-          subtitle={<span dir="ltr">{msToTimecode(previewSeg.start_ms)} → {msToTimecode(previewSeg.end_ms)}</span>}
+          subtitle={
+            <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+              <span dir="ltr">{msToTimecode(previewSeg.start_ms)} → {msToTimecode(previewSeg.end_ms)}</span>
+              <SeverityBadge severity={previewSeg.severity} />
+              <LabelChips labels={(previewSeg.labels || '').split(',').map(l => l.trim()).filter(Boolean)} size="xxs" />
+            </div>
+          }
           size="xl"
           onClose={() => setPreviewSeg(null)}
         >

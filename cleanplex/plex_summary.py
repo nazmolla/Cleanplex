@@ -78,15 +78,10 @@ def describe(stats: dict) -> list[str]:
     share = f", {round(100 * covered / runtime)}% of the runtime ({duration_text(runtime)})" if runtime else ""
     lines.append(f"Flagged time: {duration_text(covered)}{share}")
 
-    labels = Counter(
-        label for seg in segments for label in dict.fromkeys(t.strip() for t in (seg["labels"] or "").split(",") if t.strip())
-    )
-    if labels:
-        lines.append("Found: " + ", ".join(f"{label_name(lab)} ×{c}" for lab, c in labels.most_common()))
-    severities = Counter(effective_severity(seg) for seg in segments)
-    lines.append("Severity: " + ", ".join(f"{severities[s]} {s}" for s in ("high", "medium", "low", "minimal") if severities[s]))
-    sources = Counter(_SOURCE_NAMES.get(seg["source"] or "scanner", "imported") for seg in segments)
-    lines.append("From: " + ", ".join(f"{name} {c}" for name, c in sources.most_common()))
+    severities = Counter(seg["severity"] or "high" for seg in segments)
+    sev_parts = [f"{severities[s]} {s}" for s in ("high", "medium", "low", "minimal") if severities[s]]
+    if sev_parts:
+        lines.append("Severity: " + ", ".join(sev_parts))
     lines.extend(_review_lines(stats))
     return lines
 

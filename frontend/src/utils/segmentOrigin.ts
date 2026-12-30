@@ -3,6 +3,7 @@ import { translate, type TranslateFn } from '../i18n'
 /** Human-readable name for what produced a segment (#92). */
 
 const DETECTORS: Record<string, string> = {
+  'gen4': 'Gen 4',
   'nudenet-320n': 'NudeNet 320n',
   'nudenet-640m': 'NudeNet 640m',
   'siglip-base-224': 'SigLIP',

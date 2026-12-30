@@ -475,6 +475,17 @@ DEFAULT_SETTINGS = {
     "excluded_library_ids": "[]",
     "scan_ratings": "[]",  # empty = scan all ratings
     "scan_labels": '["FEMALE_BREAST_EXPOSED","FEMALE_GENITALIA_EXPOSED","ANUS_EXPOSED","BUTTOCKS_EXPOSED","MALE_GENITALIA_EXPOSED","FEMALE_GENITALIA_COVERED","FEET_EXPOSED","FEMALE_BREAST_COVERED"]',
+    # Gen 4 unified 1-fps dual-backbone + temporal scanner settings.
+    # Defaults to "legacy" so fresh installs without Gen 4 weights keep working out of the box.
+    "scanner_engine": "legacy",
+    "gen4_model_path": "",
+    "gen4_enter_threshold": "0.45",
+    "gen4_hold_threshold": "0.28",
+    "gen4_same_tier_gap_s": "4",
+    "gen4_dip_absorb_s": "4",
+    "gen4_label_thresholds": "{}",
+    # Editable per-label severity bucket overrides: JSON {LABEL: "high"|"medium"|"low"|"minimal"|"none"}.
+    "label_severities": "{}",
     "nudenet_model": "320n",
     # Empty means "use subtitle_scanner.DEFAULT_WORDLIST"; a JSON array overrides it.
     "profanity_wordlist": "",
@@ -599,7 +610,12 @@ async def init_db() -> None:
             # Labels the local re-check found for a pulled claim: Hayaa sends none
             # (ABUSE_RESISTANCE §7), so a pulled segment takes its labels from this server's scan.
             "ALTER TABLE hayaa_claims ADD COLUMN verify_labels TEXT DEFAULT ''",
+            # Compact per-second label runs for Gen 4 segments so label bucket changes re-split
+            # affected segments in milliseconds without re-decoding video.
+            "ALTER TABLE segments ADD COLUMN label_timeline TEXT DEFAULT ''",
+            "ALTER TABLE removed_segments ADD COLUMN label_timeline TEXT DEFAULT ''",
             "CREATE INDEX IF NOT EXISTS idx_scan_jobs_queue ON scan_jobs(status, queue_pos)",
+            "CREATE INDEX IF NOT EXISTS idx_scan_jobs_library ON scan_jobs(library_id)",
         ]
         for stmt in migrations:
             try:
@@ -1229,13 +1245,21 @@ FP_VERIFIER = 2
 FP_COMMUNITY = 3
 _ACTIVE = "COALESCE(false_positive, 0) = 0"
 _ACTIVE_S = "COALESCE(s.false_positive, 0) = 0"
+# Columns returned for listing/playback queries — intentionally omits the large
+# Gen 4 `label_timeline` JSON blob (which is only needed by label rebucketing).
+_SEGMENT_LIST_COLS = (
+    "id, plex_guid, title, start_ms, end_ms, confidence, labels, "
+    "thumbnail_path, created_at, thumbnail_ms, refined_at, category, "
+    "severity, action, channel, source, language, detector, "
+    "false_positive, hover_status, hayaa_claim_id, version_id"
+)
 
 async def get_segments_for_guid(plex_guid: str, include_false_positives: bool = False) -> list[dict]:
     """Return a title's segments by start time; marked false positives only if asked."""
     where = "plex_guid=?" if include_false_positives else f"plex_guid=? AND {_ACTIVE}"
     async with get_connection() as conn:
         rows = await conn.execute_fetchall(
-            f"SELECT * FROM segments WHERE {where} ORDER BY start_ms", (plex_guid,)
+            f"SELECT {_SEGMENT_LIST_COLS} FROM segments WHERE {where} ORDER BY start_ms", (plex_guid,)
         )
         return [dict(r) for r in rows]
 
@@ -1245,7 +1269,7 @@ async def get_segments_for_version(version_id: int, include_false_positives: boo
     where = "version_id=?" if include_false_positives else f"version_id=? AND {_ACTIVE}"
     async with get_connection() as conn:
         rows = await conn.execute_fetchall(
-            f"SELECT * FROM segments WHERE {where} ORDER BY start_ms", (version_id,)
+            f"SELECT {_SEGMENT_LIST_COLS} FROM segments WHERE {where} ORDER BY start_ms", (version_id,)
         )
         return [dict(r) for r in rows]
 
@@ -1260,7 +1284,7 @@ async def get_segments_for_versions(version_ids: list[int], include_false_positi
         for i in range(0, len(version_ids), 500):
             chunk = version_ids[i:i + 500]
             rows += await conn.execute_fetchall(
-                f"SELECT * FROM segments WHERE version_id IN ({','.join('?' * len(chunk))}){active} "
+                f"SELECT {_SEGMENT_LIST_COLS} FROM segments WHERE version_id IN ({','.join('?' * len(chunk))}){active} "
                 "ORDER BY version_id, start_ms",
                 chunk,
             )
@@ -1268,16 +1292,19 @@ async def get_segments_for_versions(version_ids: list[int], include_false_positi
 
 
 async def get_segments_for_guids(plex_guids: list[str], include_false_positives: bool = False) -> list[dict]:
-    """Return all segments for multiple guids in a single query, ordered by plex_guid, start_ms."""
+    """Return all segments for multiple guids, ordered by plex_guid, start_ms."""
     if not plex_guids:
         return []
     active = "" if include_false_positives else f" AND {_ACTIVE}"
     async with get_connection() as conn:
-        placeholders = ",".join("?" * len(plex_guids))
-        rows = await conn.execute_fetchall(
-            f"SELECT * FROM segments WHERE plex_guid IN ({placeholders}){active} ORDER BY plex_guid, start_ms",
-            plex_guids,
-        )
+        rows: list = []
+        for i in range(0, len(plex_guids), 500):
+            chunk = plex_guids[i:i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            rows += await conn.execute_fetchall(
+                f"SELECT {_SEGMENT_LIST_COLS} FROM segments WHERE plex_guid IN ({placeholders}){active} ORDER BY plex_guid, start_ms",
+                chunk,
+            )
         return [dict(r) for r in rows]
 
 
@@ -1292,7 +1319,7 @@ async def get_segments_for_guid_with_setting(
     # Review lists: marked false positives are included so they can be undone.
     async with get_connection() as conn:
         rows = await conn.execute_fetchall(
-            "SELECT * FROM segments WHERE plex_guid=? ORDER BY start_ms", (plex_guid,)
+            f"SELECT {_SEGMENT_LIST_COLS} FROM segments WHERE plex_guid=? ORDER BY start_ms", (plex_guid,)
         )
         row = await (
             await conn.execute("SELECT value FROM settings WHERE key=?", (setting_key,))
@@ -1310,7 +1337,7 @@ async def get_segments_for_guids_with_setting(
         for i in range(0, len(plex_guids), 500):  # chunked: SQLite's variable limit
             chunk = plex_guids[i:i + 500]
             rows += await conn.execute_fetchall(
-                f"SELECT * FROM segments WHERE plex_guid IN ({','.join('?' * len(chunk))}) ORDER BY plex_guid, start_ms",
+                f"SELECT {_SEGMENT_LIST_COLS} FROM segments WHERE plex_guid IN ({','.join('?' * len(chunk))}) ORDER BY plex_guid, start_ms",
                 chunk,
             )
         row = await (await conn.execute("SELECT value FROM settings WHERE key=?", (setting_key,))).fetchone()
@@ -2101,6 +2128,18 @@ async def get_all_segments(limit: int = 200, offset: int = 0) -> list[dict]:
         return [dict(r) for r in rows]
 
 
+async def get_label_severity_overrides() -> dict[str, str]:
+    """Return user overrides for label -> severity tier from settings."""
+    raw = await get_setting("label_severities", "{}")
+    try:
+        parsed = json.loads(raw or "{}")
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(k): str(v) for k, v in parsed.items() if isinstance(v, str)}
+
+
 async def insert_segment(
     plex_guid: str,
     title: str,
@@ -2118,12 +2157,15 @@ async def insert_segment(
     thumbnail_ms: int | None = None,
     false_positive: int = 0,
     version_id: int | None = None,
+    label_timeline: str = "",
+    mark_refined: bool = False,
 ) -> int:
     """Insert one segment and return its row id; false_positive 2 stores a verifier rejection (inactive, undoable).
 
     Classification defaults describe scanner output so existing callers keep
     their behaviour; importers pass the values parsed from the source file.
     """
+    overrides = await get_label_severity_overrides()
     async with get_connection() as conn:
         vid = version_id
         if vid is None:
@@ -2131,36 +2173,42 @@ async def insert_segment(
                 "SELECT id FROM title_versions WHERE plex_guid=? ORDER BY id LIMIT 1", (plex_guid,)
             )).fetchone()
             vid = int(vrow["id"]) if vrow else 0
+        refined_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if mark_refined else None
         cursor = await conn.execute(
             "INSERT INTO segments(plex_guid, version_id, title, start_ms, end_ms, confidence, thumbnail_path, "
-            "labels, category, severity, action, channel, source, detector, thumbnail_ms, false_positive) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "labels, category, severity, action, channel, source, detector, thumbnail_ms, false_positive, "
+            "label_timeline, refined_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (plex_guid, vid, title, start_ms, end_ms, confidence, thumbnail_path, labels,
-             category, severity, action, channel, source, detector, thumbnail_ms, false_positive),
+             category, severity, action, channel, source, detector, thumbnail_ms, false_positive,
+             label_timeline, refined_ts),
         )
         segment_id = cursor.lastrowid
         # A rescan rewrites segments, so a window the user already marked as a false
         # positive would come back. Detector output overlapping such a window starts
-        # out marked; imports are the user's own data and are left alone.
+        # out marked, scoped to the same detector family (legacy NudeNet/SigLIP
+        # feedback never suppresses or overwrites Gen 4 segments, and vice versa).
         if source in ("scanner", "siglip"):
+            is_gen4 = (detector or "").startswith("gen4")
+            det_cond = "f.detector LIKE 'gen4%'" if is_gen4 else "COALESCE(f.detector, '') NOT LIKE 'gen4%'"
             await conn.execute(
                 "UPDATE segments SET false_positive=1 WHERE id=? AND EXISTS ("
-                "SELECT 1 FROM segment_feedback f WHERE f.plex_guid=? AND f.verdict='false_positive' "
+                f"SELECT 1 FROM segment_feedback f WHERE f.plex_guid=? AND f.verdict='false_positive' AND {det_cond} "
                 "AND (COALESCE(f.version_id, 0) = ? OR COALESCE(f.version_id, 0) = 0 OR ? = 0) "
                 "AND f.start_ms < ? AND f.end_ms > ?)",
                 (segment_id, plex_guid, vid, vid, end_ms, start_ms),
             )
             # Same for a label correction: a rescan must not undo the user's relabel.
             fixed = await (await conn.execute(
-                "SELECT corrected_labels FROM segment_feedback WHERE plex_guid=? AND verdict='relabeled' "
-                "AND (COALESCE(version_id, 0) = ? OR COALESCE(version_id, 0) = 0 OR ? = 0) "
-                "AND corrected_labels != '' AND start_ms < ? AND end_ms > ? ORDER BY id DESC LIMIT 1",
+                f"SELECT corrected_labels FROM segment_feedback f WHERE f.plex_guid=? AND f.verdict='relabeled' AND {det_cond} "
+                "AND (COALESCE(f.version_id, 0) = ? OR COALESCE(f.version_id, 0) = 0 OR ? = 0) "
+                "AND f.corrected_labels != '' AND f.start_ms < ? AND f.end_ms > ? ORDER BY f.id DESC LIMIT 1",
                 (plex_guid, vid, vid, end_ms, start_ms),
             )).fetchone()
             if fixed:
                 await conn.execute(
                     "UPDATE segments SET labels=?, severity=? WHERE id=?",
-                    (fixed["corrected_labels"], severity_for_labels(fixed["corrected_labels"], severity), segment_id),
+                    (fixed["corrected_labels"], severity_for_labels(fixed["corrected_labels"], severity, overrides), segment_id),
                 )
         await conn.commit()
         return segment_id
@@ -2296,7 +2344,8 @@ async def relabel_segment(segment_id: int, labels: list[str], frame_path: str = 
         original = fb["labels"] if fb else (seg["labels"] or "")
         severity = seg["severity"]
         if seg["source"] in ("scanner", "siglip"):
-            severity = severity_for_labels(new, severity)
+            overrides = await get_label_severity_overrides()
+            severity = severity_for_labels(new, severity, overrides)
         await conn.execute("UPDATE segments SET labels=?, severity=? WHERE id=?", (new, severity, segment_id))
 
         frames = [frame_path] if frame_path else []
@@ -2344,6 +2393,79 @@ async def unmark_segment_false_positive(segment_id: int) -> list[str]:
         await conn.execute("UPDATE segments SET false_positive=0 WHERE id=?", (segment_id,))
         await conn.commit()
         return [r["frame_path"] for r in rows if r["frame_path"]]
+
+
+async def get_detector_segments_for_rebucket() -> list[dict]:
+    """Return active detector segments (with media path) so bucket edits can re-tier or split them."""
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            """
+            SELECT s.*,
+                   COALESCE(NULLIF(v.file_path, ''), j.file_path, '') AS file_path,
+                   COALESCE(NULLIF(v.part_files, ''), j.part_files, '') AS part_files,
+                   COALESCE(NULLIF(v.duration_ms, 0), j.duration_ms, 0) AS duration_ms
+            FROM segments s
+            LEFT JOIN title_versions v ON v.id = s.version_id AND s.version_id > 0
+            LEFT JOIN scan_jobs j ON j.plex_guid = s.plex_guid
+            WHERE COALESCE(NULLIF(s.source, ''), 'scanner') IN ('scanner', 'siglip')
+              AND COALESCE(s.false_positive, 0) = 0
+              AND COALESCE(s.labels, '') != ''
+            ORDER BY s.plex_guid, s.start_ms
+            """
+        )
+        return [dict(r) for r in rows]
+
+
+async def apply_rebucket_changes(
+    severity_updates: list[tuple[str, int]],
+    split_replacements: list[tuple[int, list[dict]]],
+) -> tuple[int, int]:
+    """Atomically apply simple severity updates and replace split segments in one transaction.
+
+    Returns (updated_count, replaced_parent_count).
+    """
+    async with get_connection() as conn:
+        if severity_updates:
+            await conn.executemany(
+                "UPDATE segments SET severity=? WHERE id=?",
+                severity_updates,
+            )
+        replaced = 0
+        for old_id, children in split_replacements:
+            old = await (await conn.execute("SELECT * FROM segments WHERE id=?", (old_id,))).fetchone()
+            if old is None:
+                continue
+            await conn.execute("DELETE FROM segments WHERE id=?", (old_id,))
+            for ch in children:
+                await conn.execute(
+                    "INSERT INTO segments(plex_guid, version_id, title, start_ms, end_ms, confidence, "
+                    "thumbnail_path, labels, category, severity, action, channel, source, detector, "
+                    "thumbnail_ms, false_positive, label_timeline, refined_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        old["plex_guid"],
+                        old["version_id"] or 0,
+                        old["title"],
+                        ch["start_ms"],
+                        ch["end_ms"],
+                        ch.get("confidence", old["confidence"] or 0.0),
+                        ch.get("thumbnail_path", old["thumbnail_path"] or ""),
+                        ch["labels"],
+                        old["category"] or "nudity",
+                        ch["severity"],
+                        old["action"] or "skip",
+                        old["channel"] or "both",
+                        old["source"] or "scanner",
+                        ch.get("detector", old["detector"] or ""),
+                        ch.get("thumbnail_ms", old["thumbnail_ms"]),
+                        0,
+                        ch.get("label_timeline", ""),
+                        old["refined_at"],
+                    ),
+                )
+            replaced += 1
+        await conn.commit()
+        return len(severity_updates), replaced
 
 
 async def get_detection_accuracy() -> list[dict]:
@@ -2627,7 +2749,7 @@ async def get_segments_for_labels(
         rows = await conn.execute_fetchall(
             f"""
             SELECT s.id, s.plex_guid, s.title, s.start_ms, s.end_ms,
-                   s.confidence, s.labels, s.thumbnail_path, s.thumbnail_ms, s.source, s.detector,
+                   s.confidence, s.labels, s.severity, s.thumbnail_path, s.thumbnail_ms, s.source, s.detector,
                    s.hover_status, j.content_rating, j.media_type, j.rating_key,
                    j.show_rating_key
             FROM segments s
@@ -2668,7 +2790,7 @@ async def get_false_positive_segments(
         rows = await conn.execute_fetchall(
             f"""
             SELECT s.id, s.plex_guid, s.title, s.start_ms, s.end_ms,
-                   s.confidence, s.labels, s.thumbnail_path, s.thumbnail_ms, s.source, s.detector,
+                   s.confidence, s.labels, s.severity, s.thumbnail_path, s.thumbnail_ms, s.source, s.detector,
                    s.hover_status, j.content_rating, j.media_type, j.rating_key,
                    j.show_rating_key, s.false_positive AS fp_state,
                    (SELECT MAX(f.created_at) FROM segment_feedback f
@@ -4241,6 +4363,115 @@ async def get_cast_for_library(library_id: str) -> dict[str, list[str]]:
     for r in rows:
         out.setdefault(r[0], []).append(r[1])
     return out
+
+
+async def get_library_titles_bundle(library_id: str, include_photos: bool = True) -> dict[str, Any]:
+    """Fetch jobs, versions, segment/FP counts, deduplicated cast, and optional actor photos in ONE SQLite connection."""
+    async with get_connection() as conn:
+        job_rows = await conn.execute_fetchall(
+            "SELECT plex_guid, rating_key, title, status, progress, finished_at, error_msg, "
+            "show_guid, show_rating_key, content_rating, media_type, year, ignored "
+            "FROM scan_jobs WHERE library_id=? ORDER BY title",
+            (library_id,),
+        )
+        jobs = [dict(r) for r in job_rows]
+
+        ver_rows = await conn.execute_fetchall(
+            "SELECT v.id, v.plex_guid, v.plex_media_id, v.resolution, v.file_path, "
+            "v.status, v.progress, v.finished_at, v.error_msg, v.duration_ms "
+            "FROM title_versions v JOIN scan_jobs j ON j.plex_guid = v.plex_guid "
+            "WHERE j.library_id=? ORDER BY v.plex_guid, v.media_index, v.id",
+            (library_id,),
+        )
+        versions_by_guid: dict[str, list[dict]] = {}
+        for r in ver_rows:
+            versions_by_guid.setdefault(r["plex_guid"], []).append(dict(r))
+
+        cnt_rows = await conn.execute_fetchall(
+            """
+            SELECT s.plex_guid,
+                   SUM(CASE WHEN COALESCE(s.false_positive, 0) = 0 THEN 1 ELSE 0 END) AS active_cnt,
+                   SUM(CASE WHEN COALESCE(s.false_positive, 0) IN (1, 2) THEN 1 ELSE 0 END) AS fp_cnt
+            FROM segments s
+            JOIN scan_jobs j ON j.plex_guid = s.plex_guid
+            WHERE j.library_id = ?
+            GROUP BY s.plex_guid
+            """,
+            (library_id,),
+        )
+        seg_counts: dict[str, int] = {}
+        fp_counts: dict[str, int] = {}
+        for r in cnt_rows:
+            if r["active_cnt"]:
+                seg_counts[r["plex_guid"]] = int(r["active_cnt"])
+            if r["fp_cnt"]:
+                fp_counts[r["plex_guid"]] = int(r["fp_cnt"])
+
+        ver_cnt_rows = await conn.execute_fetchall(
+            """
+            SELECT s.version_id,
+                   SUM(CASE WHEN COALESCE(s.false_positive, 0) = 0 THEN 1 ELSE 0 END) AS active_cnt,
+                   SUM(CASE WHEN COALESCE(s.false_positive, 0) IN (1, 2) THEN 1 ELSE 0 END) AS fp_cnt
+            FROM segments s
+            JOIN scan_jobs j ON j.plex_guid = s.plex_guid
+            WHERE j.library_id = ? AND s.version_id > 0
+            GROUP BY s.version_id
+            """,
+            (library_id,),
+        )
+        ver_seg_counts: dict[int, int] = {}
+        ver_fp_counts: dict[int, int] = {}
+        for r in ver_cnt_rows:
+            vid = int(r["version_id"])
+            if r["active_cnt"]:
+                ver_seg_counts[vid] = int(r["active_cnt"])
+            if r["fp_cnt"]:
+                ver_fp_counts[vid] = int(r["fp_cnt"])
+
+        # Query cast by distinct cast key (show_rating_key for episodes, rating_key for movies)
+        # so TV libraries fetch ~3k rows instead of ~150k duplicated episode*actor rows.
+        cast_rows = await conn.execute_fetchall(
+            """
+            SELECT c.rating_key, c.actor
+            FROM title_cast c
+            WHERE c.rating_key IN (
+                SELECT DISTINCT CASE WHEN j.media_type='episode' AND COALESCE(j.show_rating_key,'') != ''
+                                     THEN j.show_rating_key ELSE j.rating_key END
+                FROM scan_jobs j WHERE j.library_id = ?
+            )
+            ORDER BY c.actor
+            """,
+            (library_id,),
+        )
+        cast_by_key: dict[str, list[str]] = {}
+        for r in cast_rows:
+            cast_by_key.setdefault(r[0], []).append(r[1])
+
+        photos: dict[str, str] = {}
+        if include_photos:
+            photo_rows = await conn.execute_fetchall(
+                """
+                SELECT DISTINCT p.actor, p.thumb FROM scan_jobs j
+                JOIN title_cast c ON c.rating_key =
+                    CASE WHEN j.media_type='episode' AND COALESCE(j.show_rating_key,'') != ''
+                         THEN j.show_rating_key ELSE j.rating_key END
+                JOIN actor_photos p ON p.actor = c.actor
+                WHERE j.library_id = ?
+                """,
+                (library_id,),
+            )
+            photos = {r[0]: r[1] for r in photo_rows}
+
+    return {
+        "jobs": jobs,
+        "versions_by_guid": versions_by_guid,
+        "seg_counts": seg_counts,
+        "fp_counts": fp_counts,
+        "ver_seg_counts": ver_seg_counts,
+        "ver_fp_counts": ver_fp_counts,
+        "cast_by_key": cast_by_key,
+        "photos": photos,
+    }
 
 
 async def get_scan_jobs_by_library(library_id: str) -> list[dict]:
