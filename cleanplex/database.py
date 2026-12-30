@@ -614,6 +614,7 @@ async def init_db() -> None:
             "ALTER TABLE segments ADD COLUMN label_timeline TEXT DEFAULT ''",
             "ALTER TABLE removed_segments ADD COLUMN label_timeline TEXT DEFAULT ''",
             "CREATE INDEX IF NOT EXISTS idx_scan_jobs_queue ON scan_jobs(status, queue_pos)",
+            "CREATE INDEX IF NOT EXISTS idx_scan_jobs_library ON scan_jobs(library_id)",
         ]
         for stmt in migrations:
             try:
@@ -4185,6 +4186,115 @@ async def get_cast_for_library(library_id: str) -> dict[str, list[str]]:
     for r in rows:
         out.setdefault(r[0], []).append(r[1])
     return out
+
+
+async def get_library_titles_bundle(library_id: str, include_photos: bool = True) -> dict[str, Any]:
+    """Fetch jobs, versions, segment/FP counts, deduplicated cast, and optional actor photos in ONE SQLite connection."""
+    async with get_connection() as conn:
+        job_rows = await conn.execute_fetchall(
+            "SELECT plex_guid, rating_key, title, status, progress, finished_at, error_msg, "
+            "show_guid, show_rating_key, content_rating, media_type, year, ignored "
+            "FROM scan_jobs WHERE library_id=? ORDER BY title",
+            (library_id,),
+        )
+        jobs = [dict(r) for r in job_rows]
+
+        ver_rows = await conn.execute_fetchall(
+            "SELECT v.id, v.plex_guid, v.plex_media_id, v.resolution, v.file_path, "
+            "v.status, v.progress, v.finished_at, v.error_msg, v.duration_ms "
+            "FROM title_versions v JOIN scan_jobs j ON j.plex_guid = v.plex_guid "
+            "WHERE j.library_id=? ORDER BY v.plex_guid, v.media_index, v.id",
+            (library_id,),
+        )
+        versions_by_guid: dict[str, list[dict]] = {}
+        for r in ver_rows:
+            versions_by_guid.setdefault(r["plex_guid"], []).append(dict(r))
+
+        cnt_rows = await conn.execute_fetchall(
+            """
+            SELECT s.plex_guid,
+                   SUM(CASE WHEN COALESCE(s.false_positive, 0) = 0 THEN 1 ELSE 0 END) AS active_cnt,
+                   SUM(CASE WHEN COALESCE(s.false_positive, 0) IN (1, 2) THEN 1 ELSE 0 END) AS fp_cnt
+            FROM segments s
+            JOIN scan_jobs j ON j.plex_guid = s.plex_guid
+            WHERE j.library_id = ?
+            GROUP BY s.plex_guid
+            """,
+            (library_id,),
+        )
+        seg_counts: dict[str, int] = {}
+        fp_counts: dict[str, int] = {}
+        for r in cnt_rows:
+            if r["active_cnt"]:
+                seg_counts[r["plex_guid"]] = int(r["active_cnt"])
+            if r["fp_cnt"]:
+                fp_counts[r["plex_guid"]] = int(r["fp_cnt"])
+
+        ver_cnt_rows = await conn.execute_fetchall(
+            """
+            SELECT s.version_id,
+                   SUM(CASE WHEN COALESCE(s.false_positive, 0) = 0 THEN 1 ELSE 0 END) AS active_cnt,
+                   SUM(CASE WHEN COALESCE(s.false_positive, 0) IN (1, 2) THEN 1 ELSE 0 END) AS fp_cnt
+            FROM segments s
+            JOIN scan_jobs j ON j.plex_guid = s.plex_guid
+            WHERE j.library_id = ? AND s.version_id > 0
+            GROUP BY s.version_id
+            """,
+            (library_id,),
+        )
+        ver_seg_counts: dict[int, int] = {}
+        ver_fp_counts: dict[int, int] = {}
+        for r in ver_cnt_rows:
+            vid = int(r["version_id"])
+            if r["active_cnt"]:
+                ver_seg_counts[vid] = int(r["active_cnt"])
+            if r["fp_cnt"]:
+                ver_fp_counts[vid] = int(r["fp_cnt"])
+
+        # Query cast by distinct cast key (show_rating_key for episodes, rating_key for movies)
+        # so TV libraries fetch ~3k rows instead of ~150k duplicated episode*actor rows.
+        cast_rows = await conn.execute_fetchall(
+            """
+            SELECT c.rating_key, c.actor
+            FROM title_cast c
+            WHERE c.rating_key IN (
+                SELECT DISTINCT CASE WHEN j.media_type='episode' AND COALESCE(j.show_rating_key,'') != ''
+                                     THEN j.show_rating_key ELSE j.rating_key END
+                FROM scan_jobs j WHERE j.library_id = ?
+            )
+            ORDER BY c.actor
+            """,
+            (library_id,),
+        )
+        cast_by_key: dict[str, list[str]] = {}
+        for r in cast_rows:
+            cast_by_key.setdefault(r[0], []).append(r[1])
+
+        photos: dict[str, str] = {}
+        if include_photos:
+            photo_rows = await conn.execute_fetchall(
+                """
+                SELECT DISTINCT p.actor, p.thumb FROM scan_jobs j
+                JOIN title_cast c ON c.rating_key =
+                    CASE WHEN j.media_type='episode' AND COALESCE(j.show_rating_key,'') != ''
+                         THEN j.show_rating_key ELSE j.rating_key END
+                JOIN actor_photos p ON p.actor = c.actor
+                WHERE j.library_id = ?
+                """,
+                (library_id,),
+            )
+            photos = {r[0]: r[1] for r in photo_rows}
+
+    return {
+        "jobs": jobs,
+        "versions_by_guid": versions_by_guid,
+        "seg_counts": seg_counts,
+        "fp_counts": fp_counts,
+        "ver_seg_counts": ver_seg_counts,
+        "ver_fp_counts": ver_fp_counts,
+        "cast_by_key": cast_by_key,
+        "photos": photos,
+    }
 
 
 async def get_scan_jobs_by_library(library_id: str) -> list[dict]:

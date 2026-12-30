@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import os
 import traceback
 from pathlib import Path
@@ -10,6 +11,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers, MutableHeaders
 
 from ..logger import get_logger
 from .routes.settings import router as settings_router
@@ -45,6 +47,93 @@ class _HashedAssets(StaticFiles):
         if response.status_code in (200, 304):
             response.headers["Cache-Control"] = _ASSET_CACHE
         return response
+_GZIP_MIN_BYTES = 1024
+_GZIP_MEDIA_PREFIXES = (
+    b"application/json",
+    b"application/javascript",
+    b"text/javascript",
+    b"text/css",
+    b"text/html",
+)
+
+
+class _SelectiveGZipMiddleware:
+    """Compress JSON/JS/CSS/HTML responses without buffering SSE, video, images, or byte ranges."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        accept_encoding = headers.get("accept-encoding", "")
+        path = scope.get("path", "")
+        if (
+            "gzip" not in accept_encoding.lower()
+            or path.startswith("/api/events")
+            or "range" in headers
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        start_msg = None
+        should_gzip = False
+        chunks: list[bytes] = []
+
+        async def send_wrapper(message):
+            nonlocal start_msg, should_gzip
+            if message["type"] == "http.response.start":
+                status = message.get("status", 200)
+                raw_headers = message.get("headers", [])
+                ctype = b""
+                has_encoding = False
+                for k, v in raw_headers:
+                    lk = k.lower()
+                    if lk == b"content-type":
+                        ctype = v.lower()
+                    elif lk == b"content-encoding":
+                        has_encoding = True
+                if (
+                    status == 200
+                    and not has_encoding
+                    and any(ctype.startswith(p) for p in _GZIP_MEDIA_PREFIXES)
+                ):
+                    should_gzip = True
+                    start_msg = message
+                    return
+                await send(message)
+                return
+
+            if message["type"] == "http.response.body":
+                if not should_gzip:
+                    await send(message)
+                    return
+                body = message.get("body", b"")
+                if body:
+                    chunks.append(body)
+                if message.get("more_body", False):
+                    return
+                full = b"".join(chunks)
+                chunks.clear()
+                resp_headers = MutableHeaders(scope=start_msg)
+                if len(full) >= _GZIP_MIN_BYTES:
+                    full = gzip.compress(full, compresslevel=5)
+                    resp_headers["Content-Encoding"] = "gzip"
+                    resp_headers["Content-Length"] = str(len(full))
+                    vary = resp_headers.get("Vary", "")
+                    if "accept-encoding" not in vary.lower():
+                        resp_headers["Vary"] = f"{vary}, Accept-Encoding" if vary else "Accept-Encoding"
+                await send(start_msg)
+                await send({"type": "http.response.body", "body": full, "more_body": False})
+                return
+
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
 logger = get_logger(__name__)
 
 
@@ -75,6 +164,7 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(_SelectiveGZipMiddleware)
 
     app.include_router(settings_router)
     app.include_router(sessions_router)

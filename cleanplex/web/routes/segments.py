@@ -252,17 +252,39 @@ async def sync_library(library_id: str):
         return {"ok": False, "error": str(e)}
 
 
-@router.get("/libraries/{library_id}/titles")
-async def get_titles_in_library(library_id: str):
-    """Return all titles for a given library with per-version status and Plex poster URLs."""
-    jobs = await db.get_scan_jobs_by_library(library_id)
-    versions_by_guid = await db.get_title_versions_for_library(library_id)
-    seg_counts = await db.get_segment_counts_for_library(library_id)
-    fp_counts = await db.get_false_positive_counts_for_library(library_id)
-    ver_seg_counts = await db.get_segment_counts_by_version_for_library(library_id)
-    ver_fp_counts = await db.get_false_positive_counts_by_version_for_library(library_id)
-    cast = await db.get_cast_for_library(library_id)
+@router.get("/libraries/{library_id}/actor-photos")
+async def get_library_actor_photos(library_id: str):
+    """Return {actor: plex_image_path} for a library, loaded lazily when the Actor filter opens."""
     photos = await db.get_actor_photos_for_library(library_id)
+    actor_photos = {
+        a: "/photo/:/transcode?width=96&height=96&minSize=1&upscale=1&url=" + quote(t, safe="")
+        for a, t in photos.items()
+    }
+    return Response(
+        content=json.dumps({"actor_photos": actor_photos}),
+        media_type="application/json",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@router.get("/libraries/{library_id}/titles")
+async def get_titles_in_library(library_id: str, compact: bool = False):
+    """Return all titles for a given library with per-version status and Plex poster URLs.
+
+    When *compact=True* (used by Browse):
+    - Omits actor_photos (loaded lazily via /actor-photos when the Filter panel opens).
+    - Sends deduplicated *cast_by_key* instead of repeating each show's cast on every episode.
+    - Omits redundant *versions* arrays for single-version titles (only multi-version titles need them).
+    """
+    bundle = await db.get_library_titles_bundle(library_id, include_photos=not compact)
+    jobs = bundle["jobs"]
+    versions_by_guid = bundle["versions_by_guid"]
+    seg_counts = bundle["seg_counts"]
+    fp_counts = bundle["fp_counts"]
+    ver_seg_counts = bundle["ver_seg_counts"]
+    ver_fp_counts = bundle["ver_fp_counts"]
+    cast_by_key = bundle["cast_by_key"]
+    photos = bundle["photos"]
 
     try:
         client = plex_mod.get_client()
@@ -310,24 +332,34 @@ async def get_titles_in_library(library_id: str):
             else:
                 poster_url = thumb_url
 
-        versions_payload = [
-            {
-                "id": v["id"],
-                "plex_media_id": v.get("plex_media_id") or "",
-                "resolution": v.get("resolution") or "",
-                "file_path": v.get("file_path") or "",
-                "status": v.get("status") or "pending",
-                "progress": float(v.get("progress") or 0.0),
-                "finished_at": v.get("finished_at"),
-                "error_msg": (v.get("error_msg") or "") if v.get("status") == "failed" else "",
-                "duration_ms": int(v.get("duration_ms") or 0),
-                "segment_count": ver_seg_counts.get(v["id"], 0),
-                "false_positive_count": ver_fp_counts.get(v["id"], 0),
-            }
-            for v in versions_by_guid.get(job["plex_guid"], [])
-        ]
+        raw_versions = versions_by_guid.get(job["plex_guid"], [])
+        versions_payload = (
+            [
+                {
+                    "id": v["id"],
+                    "plex_media_id": v.get("plex_media_id") or "",
+                    "resolution": v.get("resolution") or "",
+                    "file_path": v.get("file_path") or "",
+                    "status": v.get("status") or "pending",
+                    "progress": float(v.get("progress") or 0.0),
+                    "finished_at": v.get("finished_at"),
+                    "error_msg": (v.get("error_msg") or "") if v.get("status") == "failed" else "",
+                    "duration_ms": int(v.get("duration_ms") or 0),
+                    "segment_count": ver_seg_counts.get(v["id"], 0),
+                    "false_positive_count": ver_fp_counts.get(v["id"], 0),
+                }
+                for v in raw_versions
+            ]
+            if (not compact or len(raw_versions) > 1)
+            else []
+        )
 
-        result.append({
+        cast_key = (
+            show_rating_key
+            if job.get("media_type") == "episode" and show_rating_key
+            else (job.get("rating_key") or "")
+        )
+        entry = {
             "plex_guid": job["plex_guid"],
             "rating_key": job.get("rating_key", ""),
             "title": job["title"],
@@ -347,10 +379,17 @@ async def get_titles_in_library(library_id: str):
             "content_rating": job.get("content_rating", ""),
             "media_type": job.get("media_type", "movie"),
             "year": job.get("year"),
-            "cast": cast.get(job["plex_guid"], []),
             "ignored": bool(job.get("ignored", 0)),
-            "versions": versions_payload,
-        })
+        }
+        if versions_payload or not compact:
+            entry["versions"] = versions_payload
+        if not compact:
+            entry["cast"] = cast_by_key.get(cast_key, [])
+        result.append(entry)
+
+    if compact:
+        return {"titles": result, "cast_by_key": cast_by_key}
+
     # Actor photos for the actor filter (#227), as /api/plex-image paths: Plex's photo transcoder
     # fetches and shrinks the remote image, and the image proxy caches it and keeps the token server-side.
     actor_photos = {a: "/photo/:/transcode?width=96&height=96&minSize=1&upscale=1&url=" + quote(t, safe="")

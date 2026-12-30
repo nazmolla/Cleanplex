@@ -52,7 +52,7 @@ let movieList: typeof movies
 function renderAt(url = '/browse') {
   return render(<MemoryRouter initialEntries={[url]}><Browse /></MemoryRouter>)
 }
-const titleCalls = (lib: string) => mockApi.get.mock.calls.filter(([p]: [string]) => p === `/api/libraries/${lib}/titles`).length
+const titleCalls = (lib: string) => mockApi.get.mock.calls.filter(([p]: [string]) => p === `/api/libraries/${lib}/titles` || p.startsWith(`/api/libraries/${lib}/titles?`)).length
 
 beforeEach(() => {
   // shouldAdvanceTime lets the real clock keep moving under the fake timers, so
@@ -70,8 +70,9 @@ beforeEach(() => {
   mockApi.get.mockImplementation((path: string) => {
     if (path.includes('scanner-status')) return Promise.resolve(scanner)
     if (path === '/api/libraries') return Promise.resolve({ libraries })
-    if (path === '/api/libraries/lib1/titles') return Promise.resolve({ titles: movieList, actor_photos: { 'Ann Actor': '/photo/ann' } })
-    if (path === '/api/libraries/lib2/titles') return Promise.resolve({ titles: episodes })
+    if (path === '/api/libraries/lib1/titles' || path.startsWith('/api/libraries/lib1/titles?')) return Promise.resolve({ titles: movieList, actor_photos: { 'Ann Actor': '/photo/ann' } })
+    if (path === '/api/libraries/lib2/titles' || path.startsWith('/api/libraries/lib2/titles?')) return Promise.resolve({ titles: episodes })
+    if (path.endsWith('/actor-photos')) return Promise.resolve({ actor_photos: { 'Ann Actor': '/photo/ann' } })
     if (path === '/api/settings') return Promise.resolve(settings)
     if (path.startsWith('/api/markers/libraries/')) return Promise.resolve({ titles: [{ ...movies[0], marker_count: 2 }], cached: true })
     if (path.startsWith('/api/markers/titles/')) return Promise.resolve({ markers: [] })

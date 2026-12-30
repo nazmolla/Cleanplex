@@ -153,10 +153,26 @@ export default function Browse() {
   }, [setParams, requestedView])
 
   // ── Loading ───────────────────────────────────────────────────────────────────
+  const photosLoadedRef = useRef<Set<string>>(new Set())
   const fetchLibrary = useCallback(async (libId: string, signal?: AbortSignal): Promise<Title[]> => {
-    const d = await api.get<{ titles: Omit<Title, 'library_id'>[]; actor_photos?: Record<string, string> }>(`/api/libraries/${libId}/titles`, { signal })
-    if (d.actor_photos) setActorPhotos(prev => ({ ...prev, ...d.actor_photos }))
-    return d.titles.map(t => ({ ...t, library_id: libId }))
+    const d = await api.get<{
+      titles: Omit<Title, 'library_id'>[]
+      actor_photos?: Record<string, string>
+      cast_by_key?: Record<string, string[]>
+    }>(`/api/libraries/${libId}/titles?compact=1`, { signal })
+    if (d.actor_photos) {
+      photosLoadedRef.current.add(libId)
+      setActorPhotos(prev => ({ ...prev, ...d.actor_photos }))
+    }
+    const castByKey = d.cast_by_key
+    return d.titles.map(t => {
+      let cast = t.cast
+      if (!cast && castByKey) {
+        const key = t.media_type === 'episode' && t.show_rating_key ? t.show_rating_key : t.rating_key
+        cast = castByKey[key] ?? []
+      }
+      return { ...t, cast: cast ?? [], library_id: libId }
+    })
   }, [])
 
   // One controller per library: a newer reload of a library aborts its older one, so a stale
@@ -175,20 +191,74 @@ export default function Browse() {
 
   const librariesRef = useRef(libraries)
   librariesRef.current = libraries
+  const scopeLibRef = useRef(scope.lib)
+  scopeLibRef.current = scope.lib
+  const initialScopeRef = useRef({ lib: scope.lib, guid: scope.guid })
+
   const reloadAll = useCallback(() => {
     for (const lib of librariesRef.current) reloadLibrary(lib.id)
   }, [reloadLibrary])
 
   useEffect(() => {
     let cancelled = false
+    const mergeLibrary = (libId: string, fresh: Title[]) => {
+      if (cancelled) return
+      setTitles(prev => [...prev.filter(t => t.library_id !== libId), ...fresh])
+    }
     ;(async () => {
       try {
         const d = await api.get<{ libraries: Library[] }>('/api/libraries')
         if (cancelled) return
         setLibraries(d.libraries)
-        // One request per library (a handful), in parallel; titles are never fetched one by one.
-        const lists = await Promise.all(d.libraries.map(lib => fetchLibrary(lib.id).catch(() => [] as Title[])))
-        if (!cancelled) setTitles(lists.flat())
+        if (d.libraries.length === 0) {
+          setLoading(false)
+          return
+        }
+        const { lib: initLib, guid: initGuid } = initialScopeRef.current
+        const ordered = initLib
+          ? [...d.libraries.filter(l => l.id === initLib), ...d.libraries.filter(l => l.id !== initLib)]
+          : d.libraries
+
+        const loadOne = async (lib: Library) => {
+          const controller = (ctl.current[lib.id] = new AbortController())
+          const fresh = await fetchLibrary(lib.id, controller.signal).catch(() => [] as Title[])
+          mergeLibrary(lib.id, fresh)
+          return fresh
+        }
+
+        // Load the active library first so the user sees it immediately instead of waiting on
+        // every other library (e.g., opening DD does not block behind TV Shows or Movies).
+        if (initLib && ordered[0]?.id === initLib) {
+          await loadOne(ordered[0])
+          if (!cancelled) setLoading(false)
+          const rest = ordered.slice(1)
+          const queue = [...rest]
+          const worker = async () => {
+            while (queue.length > 0 && !cancelled) {
+              const lib = queue.shift()!
+              await loadOne(lib)
+            }
+          }
+          await Promise.all(Array.from({ length: Math.min(2, rest.length) }, worker))
+        } else {
+          // Top-level or direct title deep-link: stream libraries in with bounded concurrency (2)
+          // so mobile Safari's 6-connection HTTP/1.1 pool is never saturated.
+          const queue = [...ordered]
+          let cleared = false
+          const worker = async () => {
+            while (queue.length > 0 && !cancelled) {
+              const lib = queue.shift()!
+              const fresh = await loadOne(lib)
+              if (!cleared && !cancelled) {
+                if (!initGuid || fresh.some(t => t.plex_guid === initGuid)) {
+                  cleared = true
+                  setLoading(false)
+                }
+              }
+            }
+          }
+          await Promise.all(Array.from({ length: Math.min(2, ordered.length) }, worker))
+        }
       } catch (err: any) {
         if (!cancelled) toast.error(tr('browse_err_load_libs', { error: err?.message || tr('common_unknown_error') }))
       } finally {
@@ -226,20 +296,26 @@ export default function Browse() {
 
   // Live (#89): the scan line follows the scanner; a library reloads when a scan starts or ends,
   // its titles change, or segments change for one of its titles. Events naming a title reload only
-  // that title's library; the rest (and a resync) reload them all. Progress is patched in place.
+  // that title's library; queue-only scanner_changed events update scannerStatus above without
+  // re-downloading every library's titles. Progress stays in scannerStatus so scan_progress ticks
+  // never clone the entire 7,000+ title array.
   useLiveRefresh(['scan_started', 'scan_finished', 'scanner_changed'], loadScanner, { fallbackMs: 30_000 })
   const libOfGuid = useRef<Map<string, string>>(new Map())
   libOfGuid.current = useMemo(() => new Map(titles.map(t => [t.plex_guid, t.library_id])), [titles])
-  // Libraries named by events since the last reload; null = reload all.
+  // Libraries named by events since the last reload; null = reload current scope or all.
   const dirty = useRef<Set<string> | null>(new Set())
-  useLiveRefresh(['scan_started', 'scan_finished', 'scanner_changed', 'titles_changed', 'segments_changed'], () => {
+  useLiveRefresh(['scan_started', 'scan_finished', 'titles_changed', 'segments_changed'], () => {
     const libs = dirty.current
     dirty.current = new Set()
-    if (libs === null || libs.size === 0) reloadAll()
-    else libs.forEach(reloadLibrary)
+    if (libs === null || libs.size === 0) {
+      if (scopeLibRef.current) reloadLibrary(scopeLibRef.current)
+      else reloadAll()
+    } else {
+      libs.forEach(reloadLibrary)
+    }
   }, {
     debounceMs: 500,
-    // The safety-net reload fetches every library, so it runs rarely.
+    // The safety-net reload runs rarely so idle tabs don't re-fetch every library.
     fallbackMs: 300_000,
     relevant: (_type, d) => {
       const lib = d.library_id || (d.guid && libOfGuid.current.get(d.guid))
@@ -250,8 +326,11 @@ export default function Browse() {
   })
   useLiveEvent(['scan_progress'], (_, d) => {
     setScannerStatus(s => withScanProgress(s, d))
-    setTitles(ts => (ts.some(t => t.plex_guid === d.guid) ? ts.map(t => (t.plex_guid === d.guid ? { ...t, progress: d.progress } : t)) : ts))
   })
+  const liveProgress = useMemo(
+    () => new Map((scannerStatus?.active_scans ?? []).map(s => [s.guid, s.progress])),
+    [scannerStatus?.active_scans],
+  )
 
   // Selection never outlives the titles it names.
   useEffect(() => {
@@ -313,10 +392,13 @@ export default function Browse() {
   const availableRatings = useMemo(() => Array.from(new Set(scopeTitles
     .filter(t => tf.showIgnored || ratingAllowed(t.content_rating, scanRatings))
     .map(t => normalizeRating(t.content_rating)).filter(Boolean))).sort(), [scopeTitles, scanRatings, tf.showIgnored])
-  // Suggestions for the cast filter (#227), ordered by castSort: actors in two or more titles of
-  // this level by title count or by name, or every actor whose titles have segments by segment total.
+  // Suggestions for the cast filter (#227): only computed when the filter panel is open so
+  // browsing large libraries never scans tens of thousands of actor entries on every render.
   const [castSort, setCastSort] = useState<CastSort>('titles')
-  const castSuggestions = useMemo(() => castSuggestionsFor(scopeTitles, castSort), [scopeTitles, castSort])
+  const castSuggestions = useMemo(
+    () => (filtersOpen ? castSuggestionsFor(scopeTitles, castSort) : []),
+    [filtersOpen, scopeTitles, castSort],
+  )
 
   // While a filter narrows the list, the list shows the matches directly instead of the levels (#208).
   const flat = titleFiltersActive(tf)
@@ -463,6 +545,22 @@ export default function Browse() {
   }, [])
   const libsInScope = scopeTitle ? [scopeTitle.library_id] : scope.lib ? [scope.lib] : libraries.map(l => l.id)
   const libsKey = libsInScope.join(',')
+  // Lazy-load actor photos (several MB across large libraries) only when the Filters panel opens.
+  useEffect(() => {
+    if (!filtersOpen) return
+    const missing = libsInScope.filter(id => !photosLoadedRef.current.has(id))
+    if (missing.length === 0) return
+    let cancelled = false
+    for (const id of missing) {
+      photosLoadedRef.current.add(id)
+      api.get<{ actor_photos?: Record<string, string> }>(`/api/libraries/${id}/actor-photos`)
+        .then(d => {
+          if (!cancelled && d.actor_photos) setActorPhotos(prev => ({ ...prev, ...d.actor_photos }))
+        })
+        .catch(() => { photosLoadedRef.current.delete(id) })
+    }
+    return () => { cancelled = true }
+  }, [filtersOpen, libsKey])
   useEffect(() => {
     if (view !== 'markers') return
     const missing = libsInScope.filter(id => !markerLoaded.current.has(id))
@@ -882,7 +980,7 @@ export default function Browse() {
             {t.ignored && <span className="text-xs bg-yellow-500/15 text-yellow-300 px-2 py-0.5 rounded-full flex-shrink-0">{tr('browse_ignored')}</span>}
           </>
         }
-        status={<StatusBadge status={t.status} progress={t.progress} />}
+        status={<StatusBadge status={t.status} progress={liveProgress.get(t.plex_guid) ?? t.progress} />}
         scanned={scannedCell([t], tr, formatDate, formatDateTime)}
         count={countFor([t])}
         actions={titleActions(t, name)}
@@ -1001,7 +1099,7 @@ export default function Browse() {
           <div className="min-w-0 me-auto">
             <div className="flex items-center gap-2 min-w-0">
               <h2 className="text-xl font-semibold text-gray-100 truncate">{heading}</h2>
-              {scopeTitle && <StatusBadge status={scopeTitle.status} progress={scopeTitle.progress} />}
+              {scopeTitle && <StatusBadge status={scopeTitle.status} progress={liveProgress.get(scopeTitle.plex_guid) ?? scopeTitle.progress} />}
               {scopeTitle?.ignored && <span className="text-xs bg-yellow-500/15 text-yellow-300 px-2 py-0.5 rounded-full">{tr('browse_ignored')}</span>}
               {scopeGroup && <IgnoredBadge titles={scopeTitles} />}
             </div>
