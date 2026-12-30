@@ -71,3 +71,6 @@ print(f'Queue restored: {len(rows)} pending Movies (top: {[r[\"title\"] for r in
 
 echo "Deploy complete:"
 curl -fsS http://127.0.0.1:7979/api/sessions/scanner-status | "${DST}/.venv/bin/python" -c "import sys,json; d=json.load(sys.stdin); print({k:d.get(k) for k in ('paused','queue_size','active_scans')})"
+for id in 32 1 3 26; do
+  curl -fsS -H 'Accept-Encoding: gzip' -o /dev/null -w "lib ${id} (compact+gzip): HTTP %{http_code} %{time_total}s %{size_download}B\n" --max-time 10 "http://127.0.0.1:7979/api/libraries/${id}/titles?compact=1"
+done
